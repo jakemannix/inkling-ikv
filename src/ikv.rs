@@ -781,6 +781,22 @@ impl IkvHeader {
     }
 }
 
+/// Look up an atomically published workspace cartridge without loading KV or sketches.
+pub(crate) fn cached_header(path: &Path, hash: u64, name: &str) -> Option<(IkvHeader, u64)> {
+    let file = File::open(path).ok()?;
+    let bytes = file.metadata().ok()?.len();
+    let mut page = [0; IKV_ALIGN as usize];
+    file.read_exact_at(&mut page, 0).ok()?;
+    let header = IkvHeader::deserialize(&page).ok()?;
+    if header.content_hash != hash || header.source_name != name
+        || header.cs_tail_off.checked_add(header.cs_tail_len)? > bytes
+        || header.flags & IKV_FLAG_PREFIX_CONDITIONED == 0
+    {
+        return None;
+    }
+    Some((header, bytes))
+}
+
 /// Compact 144-byte per-`(page, full_slot, kv_head)` sketch record for O(1) RAM 256K mounting
 /// and instant top-K page retrieval + diffuse background centroid approximation.
 #[repr(C)]
@@ -1724,6 +1740,9 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
 ) -> Result<PackOutcome, String> {
     if should_preempt.load(Ordering::Acquire) {
         return Ok(PackOutcome::Preempted);
+    }
+    if kv_format > KV_FMT_WHT_K3V2 {
+        return Err(format!("unsupported .ikv kv_format {kv_format}"));
     }
     if eng.kv8 || eng.tier_on() {
         return Err("kv-pack requires exact FP16 in-memory KV cache (disable --kv8 and --kv-disk)".into());

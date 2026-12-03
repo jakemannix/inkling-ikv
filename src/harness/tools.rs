@@ -1008,18 +1008,49 @@ pub fn exec_run_command_with_sandbox(
     sandbox: Option<&SandboxConfig>,
 ) -> Result<CmdOutput, String> {
     let t0 = Instant::now();
-    let mut cmd = match sandbox {
-        Some(cfg) => wrap_shell_command(command, cfg),
-        None => {
-            let mut c = Command::new("/bin/sh");
-            c.arg("-c").arg(command).current_dir(workdir);
-            c
+    let docker_container = std::env::var("INK_DOCKER_CONTAINER")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut cmd = if let Some(container) = docker_container {
+        let mut c = Command::new("/usr/local/bin/docker");
+        if let Ok(ctx) = std::env::var("INK_DOCKER_CONTEXT") {
+            if !ctx.trim().is_empty() {
+                c.arg("--context").arg(ctx);
+            }
         }
+        let container_wd = std::env::var("INK_DOCKER_WORKDIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/testbed".to_string());
+        let exec_prefix = std::env::var("INK_DOCKER_EXEC_PREFIX").unwrap_or_default();
+        let full_cmd = if exec_prefix.is_empty() {
+            command.to_string()
+        } else {
+            format!("{exec_prefix}{command}")
+        };
+        c.arg("exec")
+            .arg("-w")
+            .arg(container_wd)
+            .arg(container)
+            .arg("/bin/bash")
+            .arg("-c")
+            .arg(full_cmd);
+        c
+    } else {
+        let mut c = match sandbox {
+            Some(cfg) => wrap_shell_command(command, cfg),
+            None => {
+                let mut c = Command::new("/bin/sh");
+                c.arg("-c").arg(command).current_dir(workdir);
+                c
+            }
+        };
+        let enriched_path = build_enriched_shell_path();
+        if !enriched_path.is_empty() {
+            c.env("PATH", enriched_path);
+        }
+        c
     };
-    let enriched_path = build_enriched_shell_path();
-    if !enriched_path.is_empty() {
-        cmd.env("PATH", enriched_path);
-    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

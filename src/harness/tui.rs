@@ -1411,11 +1411,16 @@ impl AgentApp {
                 let (tx, rx) = mpsc::channel();
                 let cmd_clone = command.clone();
                 let wd_clone = workdir;
+                let cmd_timeout = std::env::var("INK_CMD_TIMEOUT_SECS")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(CMD_TIMEOUT_SECS);
                 std::thread::spawn(move || {
                     let res = exec_run_command_with_sandbox(
                         &wd_clone,
                         &cmd_clone,
-                        CMD_TIMEOUT_SECS,
+                        cmd_timeout,
                         sandbox_cfg.as_ref(),
                     );
                     let _ = tx.send(res);
@@ -2717,6 +2722,95 @@ pub fn run_plain_loop(
         true,
     );
 
+    let auto_approve = std::env::var("INK_AUTO_APPROVE").ok().as_deref() == Some("1");
+    let prompt_file = std::env::var("INK_PROMPT_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let timeout_secs: Option<u64> = std::env::var("INK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let max_tool_turns: Option<usize> = std::env::var("INK_MAX_TOOL_TURNS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0);
+
+    if let Some(pfile) = prompt_file {
+        let prompt = std::fs::read_to_string(&pfile)
+            .map_err(|e| format!("read INK_PROMPT_FILE {pfile}: {e}"))?;
+        let t_start = Instant::now();
+        let mut timed_out = false;
+        let mut hit_turn_limit = false;
+        app.drain_worker_events();
+        app.submit_input(prompt);
+        while !app.should_quit && app.is_busy() {
+            app.drain_worker_events();
+            if let Some(limit) = timeout_secs {
+                if t_start.elapsed().as_secs() >= limit {
+                    timed_out = true;
+                    eprintln!("[bench] wall-clock timeout ({limit}s) reached; cancelling generation");
+                    app.worker.request_cancel_generation();
+                    break;
+                }
+            }
+            if let Some(max_t) = max_tool_turns {
+                if app.tool_turns_this_prompt >= max_t && !app.generating {
+                    hit_turn_limit = true;
+                    eprintln!("[bench] max tool turns ({max_t}) reached; stopping");
+                    break;
+                }
+            }
+            if let Some(modal) = app.pending_modal.clone() {
+                if auto_approve {
+                    println!(
+                        "[AUTO-APPROVED] tool={} target={} ({})",
+                        modal.call.tool_name(),
+                        modal.detail,
+                        modal.reason
+                    );
+                    app.resolve_modal(true, true);
+                } else {
+                    println!(
+                        "[AUTO-DENIED] tool={} target={} ({})",
+                        modal.call.tool_name(),
+                        modal.detail,
+                        modal.reason
+                    );
+                    app.resolve_modal(false, false);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        // Drain any final events briefly
+        for _ in 0..10 {
+            app.drain_worker_events();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let wall_secs = t_start.elapsed().as_secs_f64();
+        let t = &app.telemetry;
+        let stitch_ms = t.mounted_stitch_ms_tenths as f64 / 10.0;
+        println!(
+            "\nINK_BENCH_METRICS={{\"wall_secs\":{:.2},\"tool_turns\":{},\"naive_tok\":{},\"prefilled_tok\":{},\"sys_tok\":{},\"mounted_ikv_tok\":{},\"raw_text_tok\":{},\"generated_tok\":{},\"skipped_pct\":{:.2},\"stitch_ms\":{:.1},\"mounted_files\":{},\"timed_out\":{},\"hit_turn_limit\":{}}}",
+            wall_secs,
+            app.tool_turns_this_prompt,
+            t.naive_tok(),
+            t.prefilled_tok(),
+            t.sys_tok,
+            t.mounted_ikv_tok,
+            t.raw_text_tok,
+            t.generated_tok,
+            t.skipped_pct(),
+            stitch_ms,
+            app.mounted_files.len(),
+            timed_out,
+            hit_turn_limit,
+        );
+        let _ = io::stdout().flush();
+        app.worker.shutdown();
+        return Ok(());
+    }
+
     let stdin = io::stdin();
     let mut reader = stdin.lock();
 
@@ -2734,6 +2828,10 @@ pub fn run_plain_loop(
                 while !app.should_quit && app.is_busy() {
                     app.drain_worker_events();
                     if let Some(modal) = app.pending_modal.clone() {
+                        if auto_approve {
+                            app.resolve_modal(true, true);
+                            continue;
+                        }
                         println!(
                             "\n[PERMISSION REQUIRED] tool={} target={} ({})",
                             modal.call.tool_name(),

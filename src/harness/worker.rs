@@ -1134,7 +1134,7 @@ fn init_sparse_backend<'a>(
     cfg: &WorkerConfig,
 ) -> Result<(SparseBackend<'a>, usize, String), String> {
     if !eng.hgemm {
-        return Err("Kv256k-Sparse requires M5 fp16 tensor path".to_string());
+        return Err("Kv256k-Sparse requires the validated fp16 tensor path".to_string());
     }
     let sparse_ctx = resolve_sparse_ctx(cfg.ctx, cfg.ctx_set, cfg.sparse);
     let pt = resolve_sparse_page_toks(sparse_ctx);
@@ -2550,7 +2550,7 @@ mod gpu_verify_tests {
                     rel_path,
                     h,
                     &out_p.to_string_lossy(),
-                    3,
+                    crate::ikv::KV_FMT_WHT_K3V2,
                     true,
                 )
                 .expect("pack fallback ikv");

@@ -1,7 +1,7 @@
 //! Live `.shadow-ikv/` directory manager, TSV manifest persistence, content-hash staleness
 //! tracking, and priority compile queue.
 
-use crate::ikv::{fnv1a_bytes, format_file_document};
+use crate::ikv::{cached_header, fnv1a_bytes, format_file_document};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -322,6 +322,17 @@ impl ShadowStore {
             };
             seen.insert(rel.clone());
 
+            // A separate pack-list process can publish while this session owns the manifest.
+            if !self.entries.get(&rel).is_some_and(|e| e.status == ShadowState::Fresh && e.fnv1a_hash == hash) {
+                let filename = format!("{hash:016x}.ikv");
+                if let Some((h, disk_bytes)) = cached_header(&self.shadow_dir.join(&filename), hash, &rel) {
+                    self.entries.insert(rel.clone(), ShadowEntry {
+                        rel_path: rel, size, mtime_secs, fnv1a_hash: hash, ikv_filename: filename,
+                        tokens: h.n_tokens as usize, disk_bytes, status: ShadowState::Fresh,
+                    });
+                    continue;
+                }
+            }
             if let Some(existing) = self.entries.get_mut(&rel) {
                 let ikv_exists = !existing.ikv_filename.is_empty()
                     && self.shadow_dir.join(&existing.ikv_filename).is_file();
@@ -398,6 +409,9 @@ impl ShadowStore {
 
     fn cleanup_orphan_ikv(&self, ikv_filename: &str) {
         if ikv_filename.is_empty() {
+            return;
+        }
+        if std::env::var("INK_SHARED_SHADOW").ok().as_deref() == Some("1") {
             return;
         }
         let still_referenced = self
@@ -565,8 +579,7 @@ impl ShadowStore {
     pub fn fresh_ikv_for(&mut self, rel_path: &str) -> Option<(PathBuf, usize, u64)> {
         let abs = self.workdir_canon.join(rel_path);
         let (_text, _size, _mtime, cur_hash) = read_indexable_file(&abs, rel_path)?;
-        let hit = {
-            let entry = self.entries.get(rel_path)?;
+        let hit = self.entries.get(rel_path).and_then(|entry| {
             if entry.status == ShadowState::Fresh
                 && entry.fnv1a_hash == cur_hash
                 && !entry.ikv_filename.is_empty()
@@ -580,10 +593,15 @@ impl ShadowStore {
             } else {
                 None
             }
-        };
+        });
         if hit.is_some() {
             return hit;
         }
+        let external = self.shadow_dir.join(format!("{cur_hash:016x}.ikv"));
+        if let Some((header, bytes)) = cached_header(&external, cur_hash, rel_path) {
+            return Some((external, header.n_tokens as usize, bytes));
+        }
+        if !self.entries.contains_key(rel_path) { return None; }
         // Not fresh -> ensure tracked & prioritized for background compilation!
         let _ = self.mark_modified_and_prioritize(rel_path);
         None

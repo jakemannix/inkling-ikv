@@ -6,7 +6,7 @@ description = "Pre-compiled .ikv KV-cache cartridges & instant multi-file stitch
 license = "GPL-3.0-or-later"
 
 [dependencies]
-inkling = { path = "../inkling-engine" }
+inkling = { path = "../erisinky-compress" }
 libc = "0.2"
 objc2-metal = "0.3"
 

@@ -1,5 +1,6 @@
 mod harness;
 mod ikv;
+mod pack_list;
 mod task_bench;
 
 use inkling::engine::Engine;
@@ -11,6 +12,7 @@ const DEFAULT_MODEL: &str =
 const USAGE: &str = "inkling-ikv - pre-compiled .ikv KV-cache cartridges & instant multi-file stitching for Inkling 2 Mini
 
 usage:
+  inkling-ikv pack-list -i <newline-separated-relative-paths> --dir <workspace> --shadow <cache> [--kv-bits 3|4|16]
   inkling-ikv pack -i <file_or_dir> -o <out.ikv> [--kv-bits 3|4|16] [-m MODEL] [-c CTX]
   inkling-ikv read --ikv <a.ikv,b.ikv,...> -p <question> [--system TEXT] [--seam 0] [-n 512] [--temp 0] [-m MODEL] [-c CTX]
   inkling-ikv inspect <file.ikv> [more.ikv...]
@@ -279,6 +281,12 @@ fn parse() -> (String, Opts) {
 fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
+        "pack-list" => {
+            if let Err(e) = pack_list::run(&o) {
+                eprintln!("[pack-list] {e}");
+                std::process::exit(1);
+            }
+        }
         "pack" => {
             let in_path = if !o.in_path.is_empty() {
                 o.in_path.as_str()

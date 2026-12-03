@@ -67,12 +67,22 @@ pub fn resolve_engine_ctx(requested_ctx: usize, sparse: bool) -> usize {
     (raw / 64).max(128) * 64
 }
 
+/// Full-attention pages the pool keeps on the GPU, of `n_pages` in all: all of them, at most 4200.
+/// INK_IKV_HOT_PAGES=N keeps fewer. That frees GPU memory for experts on a card where they would not all fit (a
+/// 12 GB card with a desktop on it and a pool of 131,072 tokens: 57 -> 96 tok/s), but it changes the answer: a
+/// selected page that is not on the GPU is attended through its summary, not loaded. And a mount is slower (258k
+/// tokens: 0.8 -> 3.9 s with 1024 pages).
+pub fn sparse_hot_pages(n_pages: usize) -> usize {
+    let cap = std::env::var("INK_IKV_HOT_PAGES").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(4200);
+    n_pages.min(cap)
+}
+
 /// Memory limit of the `Kv256kPool` of a sparse session with this context (`Kv256kConfig::max_mem_bytes`).
 pub fn sparse_pool_max_mem(sparse_ctx: usize, pool_bits: u32) -> usize {
     let pt = resolve_sparse_page_toks(sparse_ctx);
     let bits = if pool_bits == 3 { 3u32 } else { 4u32 };
     let n_pages = sparse_ctx.div_ceil(pt) + 8;
-    let hot_pages = n_pages.min(4200);
+    let hot_pages = sparse_hot_pages(n_pages);
     let est = hot_pages * Kv256kPool::full_comp_page_bytes(pt, bits) + n_pages * Kv256kPool::summary_page_bytes_for(true) + (512usize << 20);
     est.clamp(1usize << 30, 6usize << 30)
 }
@@ -1165,7 +1175,7 @@ fn init_sparse_backend<'a>(
     let sparse_bits = if cfg.pool_bits == 3 { 3u32 } else { 4u32 };
     let top_k = resolve_sparse_top_k(cfg.top_k_pages, pt);
     let n_pages = sparse_ctx.div_ceil(pt) + 8;
-    let hot_pages = n_pages.min(4200);
+    let hot_pages = sparse_hot_pages(n_pages);
     let comp_pb = Kv256kPool::full_comp_page_bytes(pt, sparse_bits);
     let sum_pb = Kv256kPool::summary_page_bytes_for(true);
     let _ = (comp_pb, sum_pb);

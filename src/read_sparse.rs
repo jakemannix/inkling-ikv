@@ -60,7 +60,7 @@ pub fn run_kv_read_sparse(
     let bits = if pool_bits == 3 { 3u32 } else { 4u32 };
     let top_k = resolve_sparse_top_k(top_k_pages, pt);
     let n_pages = sparse_ctx.div_ceil(pt) + 8;
-    let hot_pages = n_pages.min(4200);
+    let hot_pages = crate::harness::worker::sparse_hot_pages(n_pages);
     let cfg = Kv256kConfig {
         max_active_batch: 1,
         max_ctx: sparse_ctx,

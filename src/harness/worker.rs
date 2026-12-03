@@ -21,7 +21,7 @@ use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
 use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use inkling::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -6,9 +6,9 @@ description = "Pre-compiled .ikv KV-cache cartridges & instant multi-file stitch
 license = "GPL-3.0-or-later"
 
 [dependencies]
-inkling = { path = "../erisinky-compress" }
+# the engine with the CUDA / ROCm backend (the port/* branches of the engine repository)
+inkling = { path = "../jake_erisinky" }
 libc = "0.2"
-objc2-metal = "0.3"
 
 [profile.release]
 opt-level = 3

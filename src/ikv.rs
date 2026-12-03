@@ -25,7 +25,7 @@ use inkling::kv256k::{Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use inkling::metal::{MTLBuffer, MTLCommandBuffer};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
@@ -856,9 +856,7 @@ impl MountedIkv {
     pub fn open(path: &str) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
         let file_bytes = file.metadata().map_err(|e| format!("stat {path}: {e}"))?.len();
-        unsafe {
-            libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
-        }
+        inkling::platform::set_nocache(file.as_raw_fd());
         let mut hdr_buf = vec![0u8; IKV_ALIGN as usize];
         if file_bytes < IKV_ALIGN {
             return Err(format!("{path}: file too small ({file_bytes} B)"));
@@ -2007,9 +2005,7 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
         .truncate(true)
         .open(&tmp_path)
         .map_err(|e| format!("create temp {tmp_path}: {e}"))?;
-    unsafe {
-        libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
-    }
+    inkling::platform::set_nocache(file.as_raw_fd());
 
     let write_res: Result<u64, String> = (|| {
         let mut w = BufWriter::with_capacity(4 << 20, file);
@@ -2982,9 +2978,7 @@ pub fn inspect_ikv(path: &str) -> Result<(), String> {
     let t0 = Instant::now();
     let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     let file_bytes = file.metadata().map_err(|e| format!("stat {path}: {e}"))?.len();
-    unsafe {
-        libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
-    }
+    inkling::platform::set_nocache(file.as_raw_fd());
     if file_bytes < IKV_ALIGN {
         return Err(format!("{path}: file too small ({file_bytes} B < {IKV_ALIGN} B header)"));
     }

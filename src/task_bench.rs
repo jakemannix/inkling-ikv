@@ -25,7 +25,7 @@ use inkling::kv256k::{
 use inkling::sampler::Sampler;
 use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use inkling::metal::{MTLBuffer, MTLCommandBuffer};
 use std::path::Path;
 use std::time::Instant;
 

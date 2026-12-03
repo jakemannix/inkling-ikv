@@ -11,7 +11,7 @@ use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::tokenizer::Tokenizer;
 
 use crate::harness::worker::{resolve_sparse_page_toks, resolve_sparse_top_k};
-use crate::ikv::{prefill_chunks, stitch_ikv_into_kv256k, stitch_ikv_slice_kv256k, MountedIkv};
+use crate::ikv::{ikv_direct_mount, prefill_chunks, stitch_ikv_into_kv256k, stitch_ikv_slice_kv256k, MountedIkv};
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_kv_read_sparse(
@@ -126,7 +126,8 @@ pub fn run_kv_read_sparse(
     let mut swa_skipped = 0usize;
     // the engine's K/V buffers are the scratch space of a mount: sized once for the largest cartridge and kept for
     // the whole loop (each stitch call would otherwise allocate them and give them back)
-    let max_len = cartridges.iter().map(|c| c.n_tokens()).max().unwrap_or(0);
+    // (a cartridge whose pages the pool reads from the file needs none of it)
+    let max_len = cartridges.iter().filter(|c| !ikv_direct_mount(&pool, c)).map(|c| c.n_tokens()).max().unwrap_or(0);
     eng.reserve(max_len.max(inkling::engine::EXT).min(eng.max_ctx), false);
     eng.kv_hold.set(true);
     for cart in &cartridges {
@@ -145,6 +146,22 @@ pub fn run_kv_read_sparse(
     eng.shrink_kv();
     let mount_ms = t_mount.elapsed().as_secs_f64() * 1e3;
     eng.gpu.prof_mark("read --sparse: mount");
+    // INK_IKV_POOL_HASH=1: a hash of the pool's packed K/V and of its scales after the mount (to compare two ways
+    // of mounting bit for bit)
+    if std::env::var("INK_IKV_POOL_HASH").is_ok() {
+        let hash = |b: &inkling::metal::Buf| {
+            use inkling::metal::MTLBuffer;
+            let n = b.length();
+            let mut v = vec![0u8; n];
+            eng.gpu.read(b, 0, &mut v);
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for c in v.chunks_exact(8) { h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x0000_0100_0000_01b3); }
+            (h, n)
+        };
+        let (hc, nc) = hash(&pool.kv_comp);
+        let (hs, ns) = hash(&pool.kv_scales);
+        eprintln!("[ikv-read-sparse] pool after the mount: packed K/V {hc:016x} ({nc} bytes), scales {hs:016x} ({ns} bytes)");
+    }
 
     // 3. question
     let t_q = Instant::now();

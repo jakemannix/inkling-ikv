@@ -33,6 +33,11 @@ Compile source files or document archives **once** (offline or while the GPU is 
 
 Requires macOS on Apple Silicon with Metal 4 and a sibling checkout of `../inkling-engine`.
 
+On Linux with an NVIDIA card (CUDA) or an AMD card (ROCm) the same commands work with the engine's CUDA / ROCm
+backend. The engine's `docs/nvidia_guide.md` is the short guide for a card with 12 to 24 GB: which model to use, how
+to pack cartridges ahead of time, how large a pool (`-c`) a card holds, and what speeds to expect. On those cards a
+`--kv-bits 4` cartridge is mounted on the GPU from the bytes of the file (0.2 s for 29,000 tokens on an RTX 4070 Ti).
+
 ```sh
 cargo build --release
 

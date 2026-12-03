@@ -1096,9 +1096,11 @@ impl MountedIkv {
             let n_tasks = n_p * IKV_N_FULL * NKV;
             let next = AtomicUsize::new(0);
             let io_ref = &io_buf[..read_len];
+            // (INK_IKV_THREADS=N: decoder threads of the full-attention pages; default 8)
+            let n_threads = std::env::var("INK_IKV_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(N_THREADS);
 
             std::thread::scope(|sc| {
-                for _ in 0..N_THREADS.min(n_tasks) {
+                for _ in 0..n_threads.min(n_tasks) {
                     sc.spawn(|| {
                         let mut yk = [0.0f32; HD];
                         let mut yv = [0.0f32; HD];
@@ -1250,6 +1252,31 @@ impl MountedIkv {
         let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
         let cap = eng.full_cap.get();
         let kv_buf = eng.kv_full.borrow();
+        if !eng.gpu.unified_memory() {
+            // A GPU with memory of its own (CUDA / ROCm): the K/V buffer is managed memory, and a CPU that writes into
+            // it moves it to the host page by page and back when a kernel reads it (27 of 33 s for 258k tokens on an
+            // RTX 4090). Decode into ordinary memory and copy each head to the device.
+            let len = t_end - t_start;
+            let head = len * HD;
+            let n_heads = IKV_N_FULL * NKV;
+            let mut tmp = vec![0u16; 2 * n_heads * head];
+            let base = tmp.as_mut_ptr() as usize;
+            let k_heads: Vec<usize> = (0..n_heads).map(|h| base + h * head * 2).collect();
+            let v_heads: Vec<usize> = (0..n_heads).map(|h| base + (n_heads + h) * head * 2).collect();
+            let res = self.decode_full_range_to_heads(t_start, t_end, 0, &k_heads, &v_heads)?;
+            let bytes = unsafe { std::slice::from_raw_parts(tmp.as_ptr() as *const u8, tmp.len() * 2) };
+            let mut h = 0usize;
+            for &s in &full_slots {
+                let (kb, vb, _) = eng.kv_slot(s);
+                for g in 0..NKV {
+                    let (ko, vo) = (kb as usize + g * cap * HD + dst_pos0 * HD, vb as usize + g * cap * HD + dst_pos0 * HD);
+                    eng.gpu.write(&kv_buf, ko * 2, &bytes[h * head * 2..(h + 1) * head * 2]);
+                    eng.gpu.write(&kv_buf, vo * 2, &bytes[(n_heads + h) * head * 2..(n_heads + h + 1) * head * 2]);
+                    h += 1;
+                }
+            }
+            return Ok(res);
+        }
         let dst_addr = kv_buf.contents().as_ptr() as usize;
         let mut k_heads = Vec::with_capacity(IKV_N_FULL * NKV);
         let mut v_heads = Vec::with_capacity(IKV_N_FULL * NKV);

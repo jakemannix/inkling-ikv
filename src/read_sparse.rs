@@ -124,6 +124,11 @@ pub fn run_kv_read_sparse(
     let window_start = (sys_toks.len() + mounted).saturating_sub(inkling::engine::EXT);
     let swa_all = std::env::var("INK_IKV_SWA_ALL").is_ok();
     let mut swa_skipped = 0usize;
+    // the engine's K/V buffers are the scratch space of a mount: sized once for the largest cartridge and kept for
+    // the whole loop (each stitch call would otherwise allocate them and give them back)
+    let max_len = cartridges.iter().map(|c| c.n_tokens()).max().unwrap_or(0);
+    eng.reserve(max_len.max(inkling::engine::EXT).min(eng.max_ctx), false);
+    eng.kv_hold.set(true);
     for cart in &cartridges {
         let start = sess.pos;
         if swa_all || start + cart.n_tokens() > window_start {
@@ -136,6 +141,8 @@ pub fn run_kv_read_sparse(
         let pin_start = start.saturating_sub(16);
         sess.pin_pos_range_capped(pin_start, (start + 128).min(sess.pos).saturating_sub(pin_start), pt, max_pinned);
     }
+    eng.kv_hold.set(false);
+    eng.shrink_kv();
     let mount_ms = t_mount.elapsed().as_secs_f64() * 1e3;
     eng.gpu.prof_mark("read --sparse: mount");
 

@@ -101,6 +101,20 @@ pub fn run_kv_read_sparse(
     let sys_ms = t_sys.elapsed().as_secs_f64() * 1e3;
     eng.gpu.prof_mark("read --sparse: system prompt");
 
+    // INK_IKV_BENCH_DECODE=1: what the CPU alone needs to decode the full-attention K/V of every cartridge into
+    // ordinary memory (no GPU buffer involved); the difference to the mount below is copies and GPU work
+    if std::env::var("INK_IKV_BENCH_DECODE").is_ok() {
+        let t0 = Instant::now();
+        let mut elems = 0usize;
+        for cart in &cartridges {
+            let (k, v, _, _) = cart.decode_full_kv_range(0, cart.n_tokens())?;
+            elems += k.len() + v.len();
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        eprintln!("[ikv-read-sparse] CPU decode alone: {:.2} s for {} cartridges ({:.2} GiB of fp16 K/V, {:.2} GiB/s)",
+                  dt, cartridges.len(), elems as f64 * 2.0 / (1u64 << 30) as f64, elems as f64 * 2.0 / (1u64 << 30) as f64 / dt);
+    }
+
     // 2. cartridges. The sliding-window layers see the last EXT tokens only, and the question follows the last
     // cartridge: a cartridge that ends before that window gets its full-attention K/V mounted and nothing else (its
     // sliding-window tail and conv state would be overwritten by the cartridges after it). INK_IKV_SWA_ALL=1 mounts

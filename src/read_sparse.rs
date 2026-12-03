@@ -61,7 +61,6 @@ pub fn run_kv_read_sparse(
     let top_k = resolve_sparse_top_k(top_k_pages, pt);
     let n_pages = sparse_ctx.div_ceil(pt) + 8;
     let hot_pages = n_pages.min(4200);
-    let est_bytes = hot_pages * Kv256kPool::full_comp_page_bytes(pt, bits) + n_pages * Kv256kPool::summary_page_bytes_for(true) + (512usize << 20);
     let cfg = Kv256kConfig {
         max_active_batch: 1,
         max_ctx: sparse_ctx,
@@ -74,13 +73,20 @@ pub fn run_kv_read_sparse(
         swa_inner_fp16: false,
         use_dc_mean: true,
         duo: DuoHeadConfig::all_retrieval(),
-        max_mem_bytes: est_bytes.clamp(1usize << 30, 6usize << 30),
+        max_mem_bytes: crate::harness::worker::sparse_pool_max_mem(sparse_ctx, pool_bits),
         sum_pool_pages: n_pages,
         hot_full_pages: hot_pages,
         chunk_cap: 256,
     };
     let chunk_cap = cfg.chunk_cap;
     let mut pool = Kv256kPool::try_new(eng, cfg)?;
+    if std::env::var("INK_IKV_POOL_HASH").is_ok() {
+        use inkling::metal::MTLBuffer;
+        let mib = |b: usize| b as f64 / 1048576.0;
+        let (c, sc, su) = (pool.kv_comp.length(), pool.kv_scales.length(), pool.kv_sum.length());
+        eprintln!("[ikv-read-sparse] pool memory: {:.0} MiB used of a limit of {:.0} | packed K/V {:.0}, scales {:.0}, page summaries {:.0}, everything else {:.0}",
+                  mib(pool.mem.used_bytes), mib(pool.mem.max_bytes), mib(c), mib(sc), mib(su), mib(pool.mem.used_bytes.saturating_sub(c + sc + su)));
+    }
     let mut sess = Kv256kSession::new(0);
     let max_pinned = (top_k / 2).max(4);
 
@@ -128,7 +134,7 @@ pub fn run_kv_read_sparse(
     // the whole loop (each stitch call would otherwise allocate them and give them back)
     // (a cartridge whose pages the pool reads from the file needs none of it)
     let max_len = cartridges.iter().filter(|c| !ikv_direct_mount(&pool, c)).map(|c| c.n_tokens()).max().unwrap_or(0);
-    eng.reserve(max_len.max(inkling::engine::EXT).min(eng.max_ctx), false);
+    eng.reserve(max_len.max(inkling::engine::EXT).min(crate::ikv::mount_scratch_limit(eng)), false);
     eng.kv_hold.set(true);
     for cart in &cartridges {
         let start = sess.pos;
@@ -161,6 +167,8 @@ pub fn run_kv_read_sparse(
         let (hc, nc) = hash(&pool.kv_comp);
         let (hs, ns) = hash(&pool.kv_scales);
         eprintln!("[ikv-read-sparse] pool after the mount: packed K/V {hc:016x} ({nc} bytes), scales {hs:016x} ({ns} bytes)");
+        eprintln!("[ikv-read-sparse] sliding window after the mount: inner {:016x}, inner scales {:016x}, outer {:016x}, outer scales {:016x}, conv state {:016x}",
+                  hash(&pool.swa_inner).0, hash(&pool.swa_inner_sc).0, hash(&pool.swa_outer_comp).0, hash(&pool.swa_outer_sc).0, hash(&pool.cs_pool_hcs).0);
     }
 
     // 3. question

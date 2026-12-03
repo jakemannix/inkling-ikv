@@ -324,6 +324,7 @@ fn main() {
             if o.sparse_read {
                 // the pool holds the context; the engine is the scratch space of a mount (one cartridge at a time)
                 let sparse_ctx = if o.ctx_set { o.ctx } else { 262144 };
+                harness::worker::set_sparse_reserve(sparse_ctx, o.pool_bits);
                 let eng = Engine::load(&o.model, harness::worker::resolve_engine_ctx(sparse_ctx, true));
                 let tk = Tokenizer::load(&eng.g);
                 if let Err(e) = read_sparse::run_kv_read_sparse(&eng, &tk, &o.ikv_files, &o.system, &o.prompt, max_new, sparse_ctx, o.pool_bits, o.top_k) {

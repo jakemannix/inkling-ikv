@@ -1,0 +1,167 @@
+//! `inkling-ikv read --sparse`: mount cartridges into the Kv256k-Sparse pool (up to 256K tokens of context) and answer.
+//! The pool is set up as the harness sets it up (`harness/worker.rs`, `init_sparse_backend`), so the numbers are those
+//! of a `tui` session with the same context length. With `INK_GPU_PROF=1` (CUDA / ROCm) the time per kernel of each
+//! phase is printed.
+
+use std::io::Write;
+use std::time::Instant;
+
+use inkling::engine::Engine;
+use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
+use inkling::tokenizer::Tokenizer;
+
+use crate::harness::worker::{resolve_sparse_page_toks, resolve_sparse_top_k};
+use crate::ikv::{prefill_chunks, stitch_ikv_into_kv256k, MountedIkv};
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_kv_read_sparse(
+    eng: &Engine,
+    tk: &Tokenizer,
+    ikv_paths: &[String],
+    system_prompt: &str,
+    question: &str,
+    max_new: usize,
+    sparse_ctx: usize,
+    pool_bits: u32,
+    top_k_pages: usize,
+) -> Result<(), String> {
+    if !eng.hgemm {
+        return Err("Kv256k-Sparse requires the validated fp16 tensor path".to_string());
+    }
+    let t_open = Instant::now();
+    let mut cartridges = Vec::with_capacity(ikv_paths.len());
+    for p in ikv_paths {
+        let m = MountedIkv::open(p)?;
+        m.validate_for_engine(eng)?;
+        cartridges.push(m);
+    }
+    let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+
+    let sys_text = if system_prompt.is_empty() {
+        "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>".to_string()
+    } else {
+        format!(
+            "<|message_system|><|content_text|>{system_prompt}<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+             <|message_user|><|content_text|>"
+        )
+    };
+    let q_text = format!("\n{question}<|end_message|>");
+    let sys_toks = tk.encode(&sys_text, true);
+    let q_toks = tk.encode(&q_text, true);
+    let mounted: usize = cartridges.iter().map(|c| c.n_tokens()).sum();
+    let total_prompt = sys_toks.len() + mounted + q_toks.len();
+    if total_prompt + max_new + 64 >= sparse_ctx {
+        return Err(format!("{total_prompt} prompt tokens + {max_new} new tokens do not fit into -c {sparse_ctx}"));
+    }
+
+    // the pool of a harness session with this context length
+    let pt = resolve_sparse_page_toks(sparse_ctx);
+    let bits = if pool_bits == 3 { 3u32 } else { 4u32 };
+    let top_k = resolve_sparse_top_k(top_k_pages, pt);
+    let n_pages = sparse_ctx.div_ceil(pt) + 8;
+    let hot_pages = n_pages.min(4200);
+    let est_bytes = hot_pages * Kv256kPool::full_comp_page_bytes(pt, bits) + n_pages * Kv256kPool::summary_page_bytes_for(true) + (512usize << 20);
+    let cfg = Kv256kConfig {
+        max_active_batch: 1,
+        max_ctx: sparse_ctx,
+        page_toks: pt,
+        kv_bits: bits,
+        top_k_pages: top_k,
+        use_centroids: true,
+        use_wht2_sketch: true,
+        use_tiered_swa: true,
+        swa_inner_fp16: false,
+        use_dc_mean: true,
+        duo: DuoHeadConfig::all_retrieval(),
+        max_mem_bytes: est_bytes.clamp(1usize << 30, 6usize << 30),
+        sum_pool_pages: n_pages,
+        hot_full_pages: hot_pages,
+        chunk_cap: 256,
+    };
+    let chunk_cap = cfg.chunk_cap;
+    let mut pool = Kv256kPool::try_new(eng, cfg)?;
+    let mut sess = Kv256kSession::new(0);
+    let max_pinned = (top_k / 2).max(4);
+
+    // 1. system prompt: dense prefill, then into the pool
+    eng.gpu.prof_mark("");
+    let t_sys = Instant::now();
+    let prev_tail = eng.tail.get();
+    eng.tail.set(false);
+    eng.reset();
+    eng.reserve(sys_toks.len().max(64) + 64, false);
+    prefill_chunks(eng, &sys_toks, 0, false);
+    eng.release_batch();
+    eng.tail.set(prev_tail);
+    pool.calibrate_dc_mean_from_engine(sys_toks.len());
+    pool.load_session_from_engine(&mut sess, sys_toks.len(), 0)?;
+    eng.shrink_kv();
+    sess.pin_pos_range_capped(0, (2 * pt).min(sys_toks.len()), pt, max_pinned);
+    let sys_ms = t_sys.elapsed().as_secs_f64() * 1e3;
+    eng.gpu.prof_mark("read --sparse: system prompt");
+
+    // 2. cartridges
+    let t_mount = Instant::now();
+    let mut disk_bytes = 0u64;
+    for cart in &cartridges {
+        let start = sess.pos;
+        stitch_ikv_into_kv256k(eng, &mut pool, &mut sess, cart)?;
+        disk_bytes += cart.file_bytes;
+        let pin_start = start.saturating_sub(16);
+        sess.pin_pos_range_capped(pin_start, (start + 128).min(sess.pos).saturating_sub(pin_start), pt, max_pinned);
+    }
+    let mount_ms = t_mount.elapsed().as_secs_f64() * 1e3;
+    eng.gpu.prof_mark("read --sparse: mount");
+
+    // 3. question
+    let t_q = Instant::now();
+    if q_toks.len() > 1 {
+        pool.prefill_append_chunked(&mut sess, &q_toks[..q_toks.len() - 1], chunk_cap)?;
+    }
+    let mut tok = pool.step_one(&mut sess, q_toks[q_toks.len() - 1], true)?;
+    let q_ms = t_q.elapsed().as_secs_f64() * 1e3;
+    eng.gpu.prof_mark("read --sparse: question");
+
+    // 4. answer (greedy)
+    let ctx_at_first = sess.pos;
+    let t_gen = Instant::now();
+    let mut n = 1usize;
+    let mut out = std::io::stdout();
+    let mut text: Vec<u32> = Vec::new();
+    while tok != tk.eos && n < max_new {
+        text.push(tok);
+        tok = pool.step_one(&mut sess, tok, true)?;
+        n += 1;
+    }
+    let gen_s = t_gen.elapsed().as_secs_f64();
+    eng.gpu.prof_mark("read --sparse: decode");
+    let bytes: Vec<u8> = text.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+    let _ = writeln!(out, "{}", String::from_utf8_lossy(&bytes));
+
+    eprintln!(
+        "\n[ikv-read-sparse] pool: ctx {sparse_ctx}, {pt}-token pages, top-{top_k} pages, WHT-{} | {} cartridge{} ({mounted} tok, {:.1} MiB on disk)",
+        if bits == 4 { "KV4" } else { "K3V2" },
+        cartridges.len(),
+        if cartridges.len() == 1 { "" } else { "s" },
+        disk_bytes as f64 / 1048576.0
+    );
+    eprintln!(
+        "[ikv-read-sparse] TTFT {:.1} ms: open {:.1} | system ({} tok) {:.1} | mount {:.1} ({:.0} tok/s) | question ({} tok) {:.1}",
+        open_ms + sys_ms + mount_ms + q_ms,
+        open_ms,
+        sys_toks.len(),
+        sys_ms,
+        mount_ms,
+        mounted as f64 / (mount_ms / 1e3).max(1e-9),
+        q_toks.len(),
+        q_ms
+    );
+    eprintln!(
+        "[ikv-read-sparse] decode at {ctx_at_first} tokens of context: {} tok in {:.1} ms = {:.1} tok/s",
+        n - 1,
+        gen_s * 1e3,
+        (n - 1) as f64 / gen_s.max(1e-9)
+    );
+    Ok(())
+}

@@ -11,7 +11,7 @@ use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::tokenizer::Tokenizer;
 
 use crate::harness::worker::{resolve_sparse_page_toks, resolve_sparse_top_k};
-use crate::ikv::{prefill_chunks, stitch_ikv_into_kv256k, MountedIkv};
+use crate::ikv::{prefill_chunks, stitch_ikv_into_kv256k, stitch_ikv_slice_kv256k, MountedIkv};
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_kv_read_sparse(
@@ -101,12 +101,23 @@ pub fn run_kv_read_sparse(
     let sys_ms = t_sys.elapsed().as_secs_f64() * 1e3;
     eng.gpu.prof_mark("read --sparse: system prompt");
 
-    // 2. cartridges
+    // 2. cartridges. The sliding-window layers see the last EXT tokens only, and the question follows the last
+    // cartridge: a cartridge that ends before that window gets its full-attention K/V mounted and nothing else (its
+    // sliding-window tail and conv state would be overwritten by the cartridges after it). INK_IKV_SWA_ALL=1 mounts
+    // every cartridge completely, as a session that generates between mounts has to.
     let t_mount = Instant::now();
     let mut disk_bytes = 0u64;
+    let window_start = (sys_toks.len() + mounted).saturating_sub(inkling::engine::EXT);
+    let swa_all = std::env::var("INK_IKV_SWA_ALL").is_ok();
+    let mut swa_skipped = 0usize;
     for cart in &cartridges {
         let start = sess.pos;
-        stitch_ikv_into_kv256k(eng, &mut pool, &mut sess, cart)?;
+        if swa_all || start + cart.n_tokens() > window_start {
+            stitch_ikv_into_kv256k(eng, &mut pool, &mut sess, cart)?;
+        } else {
+            stitch_ikv_slice_kv256k(eng, &mut pool, &mut sess, cart, 0, cart.n_tokens(), false)?;
+            swa_skipped += 1;
+        }
         disk_bytes += cart.file_bytes;
         let pin_start = start.saturating_sub(16);
         sess.pin_pos_range_capped(pin_start, (start + 128).min(sess.pos).saturating_sub(pin_start), pt, max_pinned);
@@ -140,7 +151,7 @@ pub fn run_kv_read_sparse(
     let _ = writeln!(out, "{}", String::from_utf8_lossy(&bytes));
 
     eprintln!(
-        "\n[ikv-read-sparse] pool: ctx {sparse_ctx}, {pt}-token pages, top-{top_k} pages, WHT-{} | {} cartridge{} ({mounted} tok, {:.1} MiB on disk)",
+        "\n[ikv-read-sparse] pool: ctx {sparse_ctx}, {pt}-token pages, top-{top_k} pages, WHT-{} | {} cartridge{} ({mounted} tok, {:.1} MiB on disk; {swa_skipped} mounted without their sliding-window tail)",
         if bits == 4 { "KV4" } else { "K3V2" },
         cartridges.len(),
         if cartridges.len() == 1 { "" } else { "s" },

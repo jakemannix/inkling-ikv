@@ -3255,10 +3255,13 @@ pub fn run_kv_read(
     eng.reset();
     eng.reserve(reserve_len, false);
 
+    // (INK_GPU_PROF=1 on CUDA / ROCm: time per kernel of each phase)
+    eng.gpu.prof_mark("");
     // 1. Prefill ONLY the short system prompt
     let t_sys = Instant::now();
     prefill_chunks(eng, &sys_toks, 0, false);
     let sys_ms = t_sys.elapsed().as_secs_f64() * 1e3;
+    eng.gpu.prof_mark("read: system prompt prefill");
 
     // 2. Mount & stitch all `.ikv` cartridges directly into Engine KV cache
     let st = match stitch_mounted_ikvs(eng, &cartridges, sys_toks.len(), recompute_seam) {
@@ -3269,11 +3272,13 @@ pub fn run_kv_read(
         }
     };
 
+    eng.gpu.prof_mark("read: mount");
     // 3. Prefill ONLY the short question suffix via Session::resume
     let mut sess = Session::resume(eng, tk, st.end_pos);
     let t_q = Instant::now();
     let first = sess.prefill(&q_toks);
     let q_ms = t_q.elapsed().as_secs_f64() * 1e3;
+    eng.gpu.prof_mark("read: question prefill");
 
     let total_ttft_ms = open_ms + sys_ms + st.mount_decode_ms + st.seam_ms + q_ms;
     let total_disk_mib: f64 = cartridges.iter().map(|c| c.file_bytes as f64).sum::<f64>() / 1048576.0;
@@ -3295,6 +3300,7 @@ pub fn run_kv_read(
         });
     }
     renderer.end(&mut out);
+    eng.gpu.prof_mark("read: decode");
 
     // 5. Timing & speedup summary
     let gen_toks = sess.stats.gen_tokens;

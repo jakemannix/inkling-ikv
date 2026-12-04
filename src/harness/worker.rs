@@ -1947,6 +1947,16 @@ pub(crate) fn init_sparse_backend<'a>(
     eng: &'a Engine,
     cfg: &WorkerConfig,
 ) -> Result<(SparseBackend<'a>, usize, String), String> {
+    init_sparse_backend_slots(eng, cfg, 1)
+}
+
+/// `slots`: how many sessions the pool can hold at once (the server keeps a checkpoint of the conversation
+/// beside the session that generates: 2).
+pub(crate) fn init_sparse_backend_slots<'a>(
+    eng: &'a Engine,
+    cfg: &WorkerConfig,
+    slots: usize,
+) -> Result<(SparseBackend<'a>, usize, String), String> {
     if !eng.hgemm {
         return Err("Kv256k-Sparse requires the validated fp16 tensor path".to_string());
     }
@@ -1961,7 +1971,7 @@ pub(crate) fn init_sparse_backend<'a>(
     let _ = (comp_pb, sum_pb);
     let max_mem_bytes = sparse_pool_max_mem(sparse_ctx, cfg.pool_bits);
     let pool_cfg = Kv256kConfig {
-        max_active_batch: 1,
+        max_active_batch: slots.max(1),
         max_ctx: sparse_ctx,
         page_toks: pt,
         kv_bits: sparse_bits,

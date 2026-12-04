@@ -64,6 +64,71 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"What is 17 * 23?"}],"effort":0.1}'
 ```
 
+### From the harness you already use (this branch)
+
+The server answers in three formats on the one port, so a harness that is set up for one of them needs a new
+address and nothing else:
+
+| The harness speaks | Give it | Checked with |
+|---|---|---|
+| OpenAI chat completions | base URL `http://127.0.0.1:8080/v1` | OpenCode 2.2.5 |
+| Anthropic Messages | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` | Claude Code 2.1.335 |
+| Ollama | `OLLAMA_HOST=127.0.0.1:8080`, or start the server with `--port 11434` when Ollama itself is not running | `ollama list`, `show`, `ps`, `run` (0.32) |
+
+```sh
+# Claude Code
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude --model inkling-2-mini
+
+# OpenCode: a provider in opencode.json, then `opencode -m inkling/inkling-2-mini`
+#   "provider": {"inkling": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "http://127.0.0.1:8080/v1"},
+#                            "models": {"inkling-2-mini": {}}}}
+
+# a program written for Ollama
+OLLAMA_HOST=127.0.0.1:8080 ollama run inkling-2-mini
+```
+
+Any model name is accepted. More endpoints than the list above: `POST /v1/messages` and
+`/v1/messages/count_tokens` (Anthropic), `POST /api/chat` and `/api/generate`, `GET /api/tags`, `/api/ps`,
+`/api/version`, `POST /api/show` (Ollama). `stop`, `stream_options.include_usage` and `tool_choice: "none"` are
+understood. Not there: images, structured output (`response_format`, `format`), embeddings, OpenAI's Responses API
+(`/v1/responses`), Ollama's model management.
+
+**The conversation stays in the context between requests.** A harness sends the whole conversation again with
+every turn. The server keeps the context of the last prompt (as a fork of the pool's session; needs the engine's
+`fork_session`), and a request whose prompt begins with all of it reads only what is new. Text that a cartridge
+covers is mounted as before; the two combine. Measured on an Apple M4 Max with the stock model, sparse pool:
+
+| | Tokens of the prompt | Time until the answer starts |
+|---|---|---:|
+| Claude Code, first request of a task | 13,641 read | 15.5 s |
+| Claude Code, the request after its tool call | 13,640 kept, 1,768 read | 3.9 s (19.6 s without the kept context) |
+| OpenCode, the request after its tool call | 10,582 kept, 3,875 read | 9.2 s |
+| A file of 15,645 tokens pasted into the first message | 15,645 mounted from its cartridge, 47 read | 0.65 s |
+| The next turn, with a second file of 8,463 tokens | 15,691 kept, 8,463 mounted, 55 read | 0.88 s |
+| A turn after that | 24,208 kept, 25 read | 0.22 s |
+
+- The pool keeps two conversations (`INK_SERVE_KEEP`, at most 4) and takes the one that covers most of a prompt.
+  A prompt under 1,024 tokens (`INK_SERVE_KEEP_MIN`) is not kept: a harness sends small requests of its own
+  between turns (a title, a topic check), and they must not push the conversation out. With `--dense` one
+  conversation is kept and any other request writes over it.
+- With the pool, the answer after a kept context can differ from the answer after reading the same prompt from
+  the start: its K/V has 4 bits per value and depends on the calls that built the context. With `--dense` the
+  two gave the same answer.
+- `INK_SERVE_REUSE=0` starts every request from an empty context, as upstream's server does.
+- The server prints one line per request (`INK_SERVE_QUIET=1`: none):
+  `[serve] #2 prompt 15408 tok: kept 13640, read 1768, mounted 0 (0 cartridges) in 3942 ms | answer 65 tok at 29.5 tok/s (stop) | 1 kept contexts`.
+  `INK_SERVE_DEBUG=1` adds where a prompt and a kept context differ when none fits; `INK_SERVE_DUMP=dir` writes
+  every request body to a file.
+
+For tools, the server follows the model's chat template in both directions: a tool call reaches the client as the
+function name and the arguments object (the model writes `{"name":..,"args":{..}}`), also in a streaming response,
+and the calls and results a client sends back go into the context in the model's own form. `reasoning_effort`
+names have the template's values (`low` 0.2, `medium` 0.7, `high` 0.9, `xhigh` and `max` 0.99).
+
+Run so far: an Apple M4 Max (Metal) with the stock model, exact and fast mode, the three clients of the table
+with one small task each. Not run: an NVIDIA or AMD card, the Q2_K model in the server, long sessions, two
+conversations at once, a conversation that reaches the context limit.
+
 ## When to Use What
 
 | Goal | Command | Notes |

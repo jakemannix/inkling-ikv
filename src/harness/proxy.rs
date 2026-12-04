@@ -3183,6 +3183,13 @@ pub fn run_serve(opts: ServeOpts) {
         .name("inkling-proxy-gpu".to_string())
         .spawn(move || {
             let eng_ctx = resolve_engine_ctx(worker_cfg.ctx, worker_cfg.sparse);
+            if worker_cfg.sparse {
+                // a GPU with memory of its own: the engine keeps what the pool needs free of experts
+                crate::harness::worker::set_sparse_reserve(
+                    crate::harness::worker::resolve_sparse_ctx(worker_cfg.ctx, worker_cfg.ctx_set, worker_cfg.sparse),
+                    worker_cfg.pool_bits,
+                );
+            }
             let eng = Engine::load(&worker_cfg.model, eng_ctx);
             eng.set_loopcd(worker_cfg.loopcd);
             let tk = Tokenizer::load(&eng.g);

@@ -40,6 +40,8 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod compat;
+
 pub const MODEL_ID: &str = "inkling-2-mini";
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MIN_WHOLE_MATCH_BYTES: usize = 16;
@@ -326,16 +328,19 @@ fn extract_message_content(val: Option<&JsonValue>) -> String {
     }
 }
 
+/// A thinking effort as a number. The names are the ones of the model's chat template (its `effort_map`), with
+/// the template's values; the template takes numbers from 0 to 0.99.
 fn parse_effort_value(v: &JsonValue) -> Option<f32> {
     match v {
-        JsonValue::Number(n) if n.is_finite() => Some((*n as f32).clamp(0.0, 1.0)),
+        JsonValue::Number(n) if n.is_finite() => Some((*n as f32).clamp(0.0, 0.99)),
         JsonValue::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "none" | "off" | "0" => Some(0.0),
-            "minimal" | "low" => Some(0.1),
-            "medium" | "med" => Some(0.5),
-            "high" => Some(0.85),
-            "max" | "xhigh" => Some(1.0),
-            other => other.parse::<f32>().ok().map(|f| f.clamp(0.0, 1.0)),
+            "minimal" => Some(0.1),
+            "low" => Some(0.2),
+            "medium" | "med" => Some(0.7),
+            "high" => Some(0.9),
+            "max" | "xhigh" => Some(0.99),
+            other => other.parse::<f32>().ok().map(|f| f.clamp(0.0, 0.99)),
         },
         _ => None,
     }
@@ -1436,12 +1441,16 @@ struct SharedProxyInfo {
     ikv_hits_total: AtomicU64,
     ikv_tokens_saved: AtomicU64,
     req_seq: AtomicU64,
+    /// size of the model file (what a model list reports)
+    model_bytes: u64,
 }
 
 enum ProxyStreamEvent {
     PromptReady {
         ikv_hits: usize,
         ikv_tokens_saved: usize,
+        prompt_tokens: usize,
+        cached_tokens: usize,
     },
     Delta {
         thinking: String,
@@ -1460,6 +1469,22 @@ enum ProxyStreamEvent {
 struct ProxyJob {
     req: ChatCompletionRequest,
     reply_tx: Sender<ProxyStreamEvent>,
+    /// only count the tokens of the prompt (the answer is a `Done` with `usage.prompt_tokens`)
+    count_only: bool,
+}
+
+/// The tokens of a prompt as it would be read without cartridges.
+fn count_prompt_tokens(tk: &Tokenizer, req: &ChatCompletionRequest) -> usize {
+    build_framed_ops(req, &WorkspaceMatcher::empty())
+        .iter()
+        .map(|op| match op {
+            FramedOp::SpecialText(s) => tk.encode(s, true).len(),
+            FramedOp::RawText(s) => tk.encode(s, false).len(),
+            FramedOp::MountIkv { matched_text, .. } | FramedOp::MountSlice { matched_text, .. } => {
+                tk.encode(matched_text, false).len()
+            }
+        })
+        .sum()
 }
 
 enum ProxyPrefillFirst {
@@ -1926,24 +1951,50 @@ fn plan_prompt(eng: &Engine, tk: &Tokenizer, ops: Vec<FramedOp>) -> Vec<PlanStep
 /// The last entry of `done` may be the beginning of a longer run of tokens; every other entry must match a whole
 /// step. None also when nothing would be left to do (the kept context never includes a prompt's last token).
 fn match_warm(plan: &[PlanStep], done: &[DoneStep]) -> Option<(usize, usize)> {
+    match_warm_why(plan, done).ok()
+}
+
+/// `match_warm` with the reason when the plan does not begin with the kept context (INK_SERVE_DEBUG prints it).
+fn match_warm_why(plan: &[PlanStep], done: &[DoneStep]) -> Result<(usize, usize), String> {
     let mut pi = 0usize;
+    let mut at = 0usize; // tokens of the kept context before step `di`
     for (di, d) in done.iter().enumerate() {
         let last = di + 1 == done.len();
-        match (d, plan.get(pi)?) {
-            (DoneStep::Mount(k), PlanStep::Mount(m)) if *k == m.key => pi += 1,
+        let Some(p) = plan.get(pi) else {
+            return Err(format!("the prompt ends after {at} tokens, the kept context goes on"));
+        };
+        match (d, p) {
+            (DoneStep::Mount(k), PlanStep::Mount(m)) if *k == m.key => {
+                at += k.t_end - k.t_start;
+                pi += 1;
+            }
             (DoneStep::Toks(dt), PlanStep::Toks(pt)) => {
                 if dt == pt {
+                    at += dt.len();
                     pi += 1;
                 } else if last && pt.len() > dt.len() && pt[..dt.len()] == dt[..] {
-                    return Some((pi, dt.len()));
+                    return Ok((pi, dt.len()));
                 } else {
-                    return None;
+                    let same = dt.iter().zip(pt.iter()).take_while(|(a, b)| a == b).count();
+                    return Err(format!(
+                        "the tokens differ {} tokens in (step {di}: kept run of {}, prompt run of {}{})",
+                        at + same,
+                        dt.len(),
+                        pt.len(),
+                        if same == dt.len().min(pt.len()) && !last { "; the run ends at a different place" } else { "" }
+                    ));
                 }
             }
-            _ => return None,
+            (DoneStep::Mount(_), PlanStep::Toks(_)) => return Err(format!("after {at} tokens the kept context has a cartridge, the prompt has text")),
+            (DoneStep::Toks(_), PlanStep::Mount(_)) => return Err(format!("after {at} tokens the kept context has text, the prompt has a cartridge")),
+            (DoneStep::Mount(_), PlanStep::Mount(_)) => return Err(format!("after {at} tokens: a different cartridge or range")),
         }
     }
-    (pi < plan.len()).then_some((pi, 0))
+    if pi < plan.len() {
+        Ok((pi, 0))
+    } else {
+        Err("the prompt is the kept context and nothing more".to_string())
+    }
 }
 
 /// The state of the context that a request can start from: a fork of the pool's session, or the dense engine's
@@ -2134,6 +2185,14 @@ fn run_prompt(
     let plan = plan_prompt(eng, tk, build_framed_ops(req, matcher));
     let n_steps = plan.len();
     let reuse = warm.best(&plan, eng, sparse.is_some());
+    if reuse.is_none() && std::env::var("INK_SERVE_DEBUG").is_ok() {
+        // why no kept context fits this prompt
+        for (ei, w) in warm.entries.iter().enumerate() {
+            if let Err(why) = match_warm_why(&plan, &w.done) {
+                eprintln!("[serve] #{req_id} kept context {ei} ({} tok) not used: {why}", w.prompt_tokens);
+            }
+        }
+    }
 
     let mut pos = 0usize;
     let mut sparse_calibrated = false;
@@ -2365,6 +2424,7 @@ fn execute_proxy_request(
 
     let temp = req.temperature.unwrap_or(crate::harness::INKLING_DEFAULT_TEMP);
     let top_p = req.top_p.unwrap_or(crate::harness::INKLING_DEFAULT_TOP_P);
+    let t_req = Instant::now();
 
     // 2.-4. The prompt goes into the context (see run_prompt). If that fails while contexts of other
     // conversations are kept, the pool may be full of them: they are let go and the prompt is read once more.
@@ -2388,6 +2448,7 @@ fn execute_proxy_request(
             return;
         }
     };
+    let prompt_ms = t_req.elapsed().as_secs_f64() * 1e3;
 
     if ikv_hits > 0 {
         shared
@@ -2401,6 +2462,8 @@ fn execute_proxy_request(
     let _ = reply_tx.send(ProxyStreamEvent::PromptReady {
         ikv_hits,
         ikv_tokens_saved,
+        prompt_tokens: cached_tokens + prefilled_tokens + ikv_tokens_saved,
+        cached_tokens,
     });
 
     // 4. Autoregressive decode loop (streams directly to SSE when `stream: true`)
@@ -2648,6 +2711,15 @@ fn execute_proxy_request(
     } else {
         "stop"
     };
+    // one line per request (INK_SERVE_QUIET=1: none): where the prompt came from and what the answer cost
+    if std::env::var("INK_SERVE_QUIET").is_err() {
+        let gen_s = (t_req.elapsed().as_secs_f64() - prompt_ms / 1e3).max(1e-9);
+        eprintln!(
+            "[serve] #{req_id} prompt {prompt_tokens} tok: kept {cached_tokens}, read {prefilled_tokens}, mounted {ikv_tokens_saved} ({ikv_hits} cartridges) in {prompt_ms:.0} ms | answer {n} tok at {:.1} tok/s ({finish_reason}) | {} kept contexts",
+            n as f64 / gen_s,
+            warm.entries.len()
+        );
+    }
     let _ = reply_tx.send(ProxyStreamEvent::Done {
         thinking: dec.full_thinking.trim().to_string(),
         text: full_text.trim().to_string(),
@@ -2694,6 +2766,22 @@ fn handle_http_connection(
             return;
         }
     };
+
+    // INK_SERVE_DUMP=dir: every request body as a file there (to see what a harness sends)
+    if let Ok(dir) = std::env::var("INK_SERVE_DUMP") {
+        if req.method == "POST" {
+            static DUMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = DUMP_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            let name = req.path.trim_matches('/').replace('/', "_");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(format!("{dir}/{n:04}-{name}.json"), &req.body);
+        }
+    }
+
+    // Ollama's API and Anthropic's Messages API (src/harness/proxy/compat.rs)
+    if compat::handle(&req, &mut stream, &shared, &job_tx, &req_urgent, default_effort) {
+        return;
+    }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("OPTIONS", _) => {
@@ -2788,6 +2876,7 @@ fn handle_http_connection(
                 .send(ProxyJob {
                     req: chat_req,
                     reply_tx,
+                    count_only: false,
                 })
                 .is_err()
             {
@@ -2809,6 +2898,7 @@ fn handle_http_connection(
                         ProxyStreamEvent::PromptReady {
                             ikv_hits,
                             ikv_tokens_saved,
+                            ..
                         } => {
                             if write_sse_headers(&mut stream, ikv_hits, ikv_tokens_saved).is_err() {
                                 return;
@@ -3166,6 +3256,7 @@ pub fn run_serve(opts: ServeOpts) {
                 ikv_hits_total: AtomicU64::new(0),
                 ikv_tokens_saved: AtomicU64::new(0),
                 req_seq: AtomicU64::new(0),
+                model_bytes: std::fs::metadata(&worker_cfg.model).map(|m| m.len()).unwrap_or(0),
             });
             if let Ok(mut slot) = shared_slot_actor.lock() {
                 *slot = Some(Arc::clone(&shared));
@@ -3180,6 +3271,19 @@ pub fn run_serve(opts: ServeOpts) {
                 let mut handled = false;
                 while let Some(job) = pending_job.take().or_else(|| job_rx.try_recv().ok()) {
                     handled = true;
+                    if job.count_only {
+                        let _ = job.reply_tx.send(ProxyStreamEvent::Done {
+                            thinking: String::new(),
+                            text: String::new(),
+                            native_tool_calls: Vec::new(),
+                            finish_reason: "stop".to_string(),
+                            usage: CompletionUsage {
+                                prompt_tokens: count_prompt_tokens(&tk, &job.req),
+                                ..Default::default()
+                            },
+                        });
+                        continue;
+                    }
                     execute_proxy_request(
                         &eng,
                         &tk,
@@ -3341,7 +3445,7 @@ pub fn run_serve(opts: ServeOpts) {
         "[serve] OpenAI API ready on http://{bind_addr}/v1 | model={MODEL_ID} | backend={backend_label} | ctx={max_ctx}"
     );
     eprintln!(
-        "[serve] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions"
+        "[serve] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (OpenAI) | POST /v1/messages (Anthropic) | POST /api/chat, /api/generate, GET /api/tags (Ollama)"
     );
 
     for stream_res in listener.incoming() {
@@ -3407,7 +3511,8 @@ mod tests {
         assert!((req.temperature.unwrap() - 0.4).abs() < 1e-6);
         assert!((req.top_p.unwrap() - 0.9).abs() < 1e-6);
         assert!(req.stream);
-        assert!((req.effort - 0.5).abs() < 1e-6);
+        // "medium" is 0.7 in the model's chat template
+        assert!((req.effort - 0.7).abs() < 1e-6);
         let tdecl = req.tools_declare_json.as_deref().expect("tools converted");
         let parsed_tools = parse_json(tdecl).expect("valid converted tool_declare JSON");
         match parsed_tools {

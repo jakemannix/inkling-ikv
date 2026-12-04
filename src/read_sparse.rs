@@ -171,6 +171,22 @@ pub fn run_kv_read_sparse(
                   hash(&pool.swa_inner).0, hash(&pool.swa_inner_sc).0, hash(&pool.swa_outer_comp).0, hash(&pool.swa_outer_sc).0, hash(&pool.cs_pool_hcs).0);
     }
 
+    // INK_IKV_POOL_DUMP=dir: the same buffers as files, to find where two ways of mounting differ
+    // (run once with INK_IKV_GPU_DECODE=0 and once without, into two directories; then `cmp -l a/kv_comp.bin
+    // b/kv_comp.bin | head` gives the offsets and the bytes)
+    if let Ok(dir) = std::env::var("INK_IKV_POOL_DUMP") {
+        use inkling::metal::MTLBuffer;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+        for (name, b) in [("kv_comp", &pool.kv_comp), ("kv_scales", &pool.kv_scales), ("swa_inner", &pool.swa_inner), ("swa_inner_sc", &pool.swa_inner_sc),
+                          ("swa_outer_comp", &pool.swa_outer_comp), ("swa_outer_sc", &pool.swa_outer_sc), ("cs_pool", &pool.cs_pool_hcs)] {
+            let mut v = vec![0u8; b.length()];
+            eng.gpu.read(b, 0, &mut v);
+            std::fs::write(format!("{dir}/{name}.bin"), &v).map_err(|e| format!("{dir}/{name}.bin: {e}"))?;
+        }
+        eprintln!("[ikv-read-sparse] pool buffers written to {dir}/ (page size of the packed K/V: {} tokens, {} bytes per K/V pair)",
+                  pool.cfg.page_toks, inkling::kv256k::kv_pair_payload_bytes(pool.cfg.kv_bits));
+    }
+
     // 3. question
     let t_q = Instant::now();
     if q_toks.len() > 1 {

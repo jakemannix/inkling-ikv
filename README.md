@@ -64,7 +64,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"What is 17 * 23?"}],"effort":0.1}'
 ```
 
-### From the harness you already use (this branch)
+### From the harness you already use
 
 The server answers in three formats on the one port, so a harness that is set up for one of them needs a new
 address and nothing else:

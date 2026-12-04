@@ -6,9 +6,9 @@ description = "Pre-compiled .ikv KV-cache cartridges & instant multi-file stitch
 license = "GPL-3.0-or-later"
 
 [dependencies]
-# the engine with the CUDA / ROCm backend: jakemannix/erisinky, branch multi-backend, checked out beside this
-# repository (it has Kv256kPool::fork_session, which `serve` uses)
-inkling = { path = "../jake_erisinky" }
+# The engine, checked out beside this repository. This branch needs the engine with the backend-neutral GPU
+# layer, the CUDA / ROCm backend and Kv256kPool::fork_session: jakemannix/erisinky, branch multi-backend.
+inkling = { path = "../inkling-engine" }
 libc = "0.2"
 
 [profile.release]

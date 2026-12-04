@@ -1482,6 +1482,8 @@ fn proxy_prefill_tokens(
     mut spec_rt: Option<&mut SpecRuntime>,
     pos: &mut usize,
     sparse_calibrated: &mut bool,
+    // false: the pool keeps the mean of the keys it has (contexts of other conversations are stored with it)
+    recalibrate: bool,
     toks: &[u32],
     logits_end: bool,
     temp: f32,
@@ -1525,7 +1527,9 @@ fn proxy_prefill_tokens(
                 }
                 eng.release_batch();
                 eng.tail.set(prev_tail);
-                sb.pool.calibrate_dc_mean_from_engine(init_len);
+                if recalibrate {
+                    sb.pool.calibrate_dc_mean_from_engine(init_len);
+                }
                 sb.pool.load_session_from_engine(&mut sb.sess, init_len, 0)?;
                 eng.shrink_kv();
                 *sparse_calibrated = true;
@@ -1607,7 +1611,9 @@ fn proxy_prefill_tokens(
             }
             eng.release_batch();
             eng.tail.set(prev_tail);
-            sb.pool.calibrate_dc_mean_from_engine(init_len);
+            if recalibrate {
+                sb.pool.calibrate_dc_mean_from_engine(init_len);
+            }
             sb.pool.load_session_from_engine(&mut sb.sess, init_len, 0)?;
             eng.shrink_kv();
             *sparse_calibrated = true;
@@ -2026,39 +2032,109 @@ impl WarmPrompt {
     }
 }
 
-fn execute_proxy_request(
+/// The kept contexts, the most recently used last.
+struct WarmSet {
+    entries: Vec<WarmPrompt>,
+}
+
+impl WarmSet {
+    fn new() -> Self {
+        WarmSet { entries: Vec::new() }
+    }
+
+    /// How many conversations are kept. The pool keeps INK_SERVE_KEEP of them (default 2, at most 4): a harness
+    /// sends small requests of its own between the turns of a conversation, and may run two conversations.
+    /// The dense engine has one K/V buffer and keeps one.
+    fn max_entries(sparse: bool) -> usize {
+        if !WarmPrompt::enabled() {
+            0
+        } else if sparse {
+            std::env::var("INK_SERVE_KEEP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).min(4)
+        } else {
+            1
+        }
+    }
+
+    /// A prompt shorter than this (INK_SERVE_KEEP_MIN tokens, default 1024) is not kept: reading it again costs
+    /// little, and keeping it would push a conversation out.
+    fn keep_min() -> usize {
+        std::env::var("INK_SERVE_KEEP_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024)
+    }
+
+    /// The kept context that covers most of `plan`: (entry, step of the plan to go on with, tokens of it done).
+    fn best(&self, plan: &[PlanStep], eng: &Engine, sparse: bool) -> Option<(usize, usize, usize)> {
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (ei, w) in self.entries.iter().enumerate() {
+            if !w.usable(eng, sparse) {
+                continue;
+            }
+            if let Some((pi, off)) = match_warm(plan, &w.done) {
+                if best.map_or(true, |(bi, _, _)| w.prompt_tokens > self.entries[bi].prompt_tokens) {
+                    best = Some((ei, pi, off));
+                }
+            }
+        }
+        best
+    }
+
+    fn release(w: WarmPrompt, sparse: Option<&mut SparseBackend<'_>>) {
+        if let (WarmCkpt::Sparse(mut ckpt), Some(sb)) = (w.ckpt, sparse) {
+            sb.pool.reset_session(&mut ckpt);
+        }
+    }
+
+    fn release_all(&mut self, mut sparse: Option<&mut SparseBackend<'_>>) {
+        for w in self.entries.drain(..) {
+            Self::release(w, sparse.as_deref_mut());
+        }
+    }
+
+    fn store(&mut self, w: WarmPrompt, mut sparse: Option<&mut SparseBackend<'_>>) {
+        let cap = Self::max_entries(sparse.is_some());
+        if cap == 0 {
+            Self::release(w, sparse);
+            return;
+        }
+        while self.entries.len() >= cap {
+            let old = self.entries.remove(0);
+            Self::release(old, sparse.as_deref_mut());
+        }
+        self.entries.push(w);
+    }
+}
+
+struct PromptOut {
+    first: ProxyPrefillFirst,
+    pos: usize,
+    prefilled_tokens: usize,
+    ikv_hits: usize,
+    ikv_tokens_saved: usize,
+    cached_tokens: usize,
+}
+
+/// Put the prompt of `req` into the context and return what the first generated token comes from.
+///
+/// The prompt is planned as steps first (runs of tokens and cartridge mounts). If it begins with all of a kept
+/// context (a client sends the whole conversation again with every turn), that checkpoint is restored and only
+/// the rest is read; otherwise the context starts empty. The last token of the prompt is a call of its own:
+/// before it, the context is kept as the starting point of the next request.
+#[allow(clippy::too_many_arguments)]
+fn run_prompt(
     eng: &Engine,
     tk: &Tokenizer,
     mut sparse: Option<&mut SparseBackend<'_>>,
     mut spec_rt: Option<&mut SpecRuntime>,
-    shared: &Arc<SharedProxyInfo>,
-    warm: &mut Option<WarmPrompt>,
-    req: ChatCompletionRequest,
-    reply_tx: &Sender<ProxyStreamEvent>,
-) {
-    // 1. Refresh ShadowStore & build fresh sub-millisecond WorkspaceMatcher (skipped under --no-ikv)
-    let matcher = match shared.shadow.as_ref().and_then(|sh| sh.lock().ok()) {
-        Some(mut st) => {
-            let _ = st.scan_workspace();
-            WorkspaceMatcher::from_shadow_store(&st)
-        }
-        None => WorkspaceMatcher::empty(),
-    };
-
-    let ops = build_framed_ops(&req, &matcher);
-    let temp = req.temperature.unwrap_or(crate::harness::INKLING_DEFAULT_TEMP);
-    let top_p = req.top_p.unwrap_or(crate::harness::INKLING_DEFAULT_TOP_P);
-
-    // 2. The prompt as steps in order: runs of tokens and cartridge mounts
-    let plan = plan_prompt(eng, tk, ops);
+    warm: &mut WarmSet,
+    req: &ChatCompletionRequest,
+    matcher: &WorkspaceMatcher,
+    temp: f32,
+    top_p: f32,
+    req_id: usize,
+) -> Result<PromptOut, String> {
+    let plan = plan_prompt(eng, tk, build_framed_ops(req, matcher));
     let n_steps = plan.len();
+    let reuse = warm.best(&plan, eng, sparse.is_some());
 
-    // 3. Start from what the last request left in the context, if this prompt begins with all of it
-    //    (a client sends the whole conversation again with every turn). Otherwise start empty.
-    let reuse = warm
-        .as_ref()
-        .filter(|w| w.usable(eng, sparse.is_some()))
-        .and_then(|w| match_warm(&plan, &w.done));
     let mut pos = 0usize;
     let mut sparse_calibrated = false;
     let mut prefilled_tokens = 0usize;
@@ -2068,16 +2144,19 @@ fn execute_proxy_request(
     let mut done: Vec<DoneStep> = Vec::new();
     // what the drafter's index of the prompt holds (runs separated by u32::MAX, as the index separates them)
     let mut static_toks: Vec<u32> = Vec::new();
-    let (start_idx, start_off) = reuse.unwrap_or((0, 0));
-    let old_warm = warm.take();
+    let (start_idx, start_off) = reuse.map_or((0, 0), |(_, pi, off)| (pi, off));
     if let Some(sr) = spec_rt.as_deref_mut() {
         sr.reset();
     }
-    match (reuse.is_some(), old_warm) {
-        (true, Some(w)) => {
+    // The pool has one mean of the keys for all its sessions, taken from the first tokens of a request. A kept
+    // context was stored with it, so it stays as it is while one is kept.
+    let mut recalibrate = false;
+    match reuse {
+        Some((ei, _, _)) => {
+            let w = warm.entries.remove(ei);
             match w.ckpt {
                 WarmCkpt::Sparse(ckpt) => {
-                    let sb = sparse.as_deref_mut().expect("sparse checkpoint without a sparse backend");
+                    let sb = sparse.as_deref_mut().ok_or("a pool checkpoint without a pool")?;
                     // the tokens the last answer generated go; the checkpoint becomes the session
                     sb.pool.reset_session(&mut sb.sess);
                     sb.sess = ckpt;
@@ -2098,21 +2177,21 @@ fn execute_proxy_request(
                 }
             }
         }
-        (_, old) => {
+        None => {
             if let Some(sb) = sparse.as_deref_mut() {
-                if let Some(WarmPrompt { ckpt: WarmCkpt::Sparse(mut ckpt), .. }) = old {
-                    sb.pool.reset_session(&mut ckpt);
-                }
                 sb.pool.reset_session(&mut sb.sess);
-                sb.pool.clear_dc_mean();
+                if warm.entries.is_empty() {
+                    sb.pool.clear_dc_mean();
+                    recalibrate = true;
+                }
             } else {
+                // the dense engine holds one context, and this prompt is written over it
+                warm.entries.clear();
                 eng.reset();
             }
         }
     }
 
-    // 4. Prefill text + transparently stitch matched `.ikv` cartridges & slices! The last token of the prompt is
-    //    a call of its own: before it, the context is kept as the starting point of the next request.
     let keep_static = spec_rt.is_some();
     let mut carry: Vec<u32> = Vec::new(); // the tokens of a mount that failed: read with the next run instead
     let mut first: Option<ProxyPrefillFirst> = None;
@@ -2120,33 +2199,27 @@ fn execute_proxy_request(
     macro_rules! prefill_run {
         ($toks:expr, $logits:expr) => {{
             let toks: &[u32] = $toks;
-            match proxy_prefill_tokens(
+            let f = proxy_prefill_tokens(
                 eng,
                 sparse.as_deref_mut(),
                 spec_rt.as_deref_mut(),
                 &mut pos,
                 &mut sparse_calibrated,
+                recalibrate,
                 toks,
                 $logits,
                 temp,
                 top_p,
-            ) {
-                Ok(f) => {
-                    prefilled_tokens += toks.len();
-                    push_done_toks(&mut done, toks);
-                    if keep_static {
-                        push_static_run(&mut static_toks, toks);
-                    }
-                    let keep = tail.len().saturating_sub(64);
-                    tail.drain(..keep);
-                    tail.extend_from_slice(&toks[toks.len().saturating_sub(32)..]);
-                    f
-                }
-                Err(e) => {
-                    let _ = reply_tx.send(ProxyStreamEvent::Error(e));
-                    return;
-                }
+            )?;
+            prefilled_tokens += toks.len();
+            push_done_toks(&mut done, toks);
+            if keep_static {
+                push_static_run(&mut static_toks, toks);
             }
+            let keep = tail.len().saturating_sub(64);
+            tail.drain(..keep);
+            tail.extend_from_slice(&toks[toks.len().saturating_sub(32)..]);
+            f
         }};
     }
     for (i, step) in plan.into_iter().enumerate() {
@@ -2171,16 +2244,20 @@ fn execute_proxy_request(
                 if !head.is_empty() {
                     prefill_run!(head, false);
                 }
-                *warm = WarmPrompt::capture(
-                    eng,
-                    sparse.as_deref_mut(),
-                    sparse_calibrated,
-                    pos,
-                    &done,
-                    &static_toks,
-                    cached_tokens + prefilled_tokens + ikv_tokens_saved,
-                    shared.req_seq.load(Ordering::Relaxed) as usize,
-                );
+                if pos >= WarmSet::keep_min() {
+                    if let Some(w) = WarmPrompt::capture(
+                        eng,
+                        sparse.as_deref_mut(),
+                        sparse_calibrated,
+                        pos,
+                        &done,
+                        &static_toks,
+                        cached_tokens + prefilled_tokens + ikv_tokens_saved,
+                        req_id,
+                    ) {
+                        warm.store(w, sparse.as_deref_mut());
+                    }
+                }
                 first = prefill_run!(last, true);
             }
             PlanStep::Mount(m) => {
@@ -2252,14 +2329,65 @@ fn execute_proxy_request(
             }
         }
     }
-    let Some(first) = first else {
-        let _ = reply_tx.send(ProxyStreamEvent::Error("empty prompt".to_string()));
-        return;
-    };
+    let first = first.ok_or("empty prompt")?;
     if let Some(sr) = spec_rt.as_deref_mut() {
         // (the last call saw one token: give the cursors the end of the prompt)
         sr.sam.prime_cursors(&tail[tail.len().saturating_sub(32)..]);
     }
+    Ok(PromptOut {
+        first,
+        pos,
+        prefilled_tokens,
+        ikv_hits,
+        ikv_tokens_saved,
+        cached_tokens,
+    })
+}
+
+fn execute_proxy_request(
+    eng: &Engine,
+    tk: &Tokenizer,
+    mut sparse: Option<&mut SparseBackend<'_>>,
+    mut spec_rt: Option<&mut SpecRuntime>,
+    shared: &Arc<SharedProxyInfo>,
+    warm: &mut WarmSet,
+    req: ChatCompletionRequest,
+    reply_tx: &Sender<ProxyStreamEvent>,
+) {
+    // 1. Refresh ShadowStore & build fresh sub-millisecond WorkspaceMatcher (skipped under --no-ikv)
+    let matcher = match shared.shadow.as_ref().and_then(|sh| sh.lock().ok()) {
+        Some(mut st) => {
+            let _ = st.scan_workspace();
+            WorkspaceMatcher::from_shadow_store(&st)
+        }
+        None => WorkspaceMatcher::empty(),
+    };
+
+    let temp = req.temperature.unwrap_or(crate::harness::INKLING_DEFAULT_TEMP);
+    let top_p = req.top_p.unwrap_or(crate::harness::INKLING_DEFAULT_TOP_P);
+
+    // 2.-4. The prompt goes into the context (see run_prompt). If that fails while contexts of other
+    // conversations are kept, the pool may be full of them: they are let go and the prompt is read once more.
+    let req_id = shared.req_seq.load(Ordering::Relaxed) as usize;
+    let mut res = run_prompt(eng, tk, sparse.as_deref_mut(), spec_rt.as_deref_mut(), warm, &req, &matcher, temp, top_p, req_id);
+    if res.is_err() && !warm.entries.is_empty() {
+        warm.release_all(sparse.as_deref_mut());
+        res = run_prompt(eng, tk, sparse.as_deref_mut(), spec_rt.as_deref_mut(), warm, &req, &matcher, temp, top_p, req_id);
+    }
+    let PromptOut {
+        first,
+        mut pos,
+        prefilled_tokens,
+        ikv_hits,
+        ikv_tokens_saved,
+        cached_tokens,
+    } = match res {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = reply_tx.send(ProxyStreamEvent::Error(e));
+            return;
+        }
+    };
 
     if ikv_hits > 0 {
         shared
@@ -2977,7 +3105,8 @@ pub fn run_serve(opts: ServeOpts) {
             );
 
             let (mut sparse, max_ctx, mut backend_label) = if worker_cfg.sparse {
-                match init_sparse_backend_slots(&eng, &worker_cfg, if WarmPrompt::enabled() { 2 } else { 1 }) {
+                // (one session slot per kept conversation, and one for the session that generates)
+                match init_sparse_backend_slots(&eng, &worker_cfg, WarmSet::max_entries(true) + 1) {
                     Ok((sb, ctx, lbl)) => (Some(sb), ctx, lbl),
                     Err(e) => {
                         eprintln!("[serve] Kv256k-Sparse init failed ({e}); using Dense FP16");
@@ -3045,7 +3174,7 @@ pub fn run_serve(opts: ServeOpts) {
 
             let mut pending_job: Option<ProxyJob> = None;
             // the context the last request left for the next one (see WarmPrompt)
-            let mut warm: Option<WarmPrompt> = None;
+            let mut warm = WarmSet::new();
             loop {
                 // Priority 1: Drain incoming OpenAI requests sequentially!
                 let mut handled = false;
@@ -3137,7 +3266,7 @@ pub fn run_serve(opts: ServeOpts) {
 
                 if sparse.is_none() {
                     // the dense engine holds the conversation, and packing writes over it
-                    warm = None;
+                    warm.entries.clear();
                 }
                 let ikv_filename = format!("{content_hash:016x}.ikv");
                 let out_path = shadow_dir.join(&ikv_filename);

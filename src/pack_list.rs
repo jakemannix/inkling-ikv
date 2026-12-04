@@ -29,7 +29,7 @@ pub fn run(o: &Opts) -> Result<(), Box<dyn Error>> {
         return Err("pack-list context must be 128..262016".into());
     }
     fs::create_dir_all(&shadow)?;
-    let eng = Engine::load(&o.model, ctx);
+    let eng = Engine::load(&crate::ensure_model_for_run(o), ctx);
     let tk = Tokenizer::load(&eng.g);
     let codec = kv_bits_to_format(o.kv_bits);
     let start = Instant::now();

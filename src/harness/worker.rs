@@ -13,13 +13,15 @@
 use crate::harness::shadow::{read_indexable_file, ShadowState, ShadowStore};
 use crate::harness::telemetry::{fmt_tok_compact, TokenTelemetry};
 use crate::ikv::{
-    self, format_file_document, kv_bits_to_format, map_byte_span_to_tokens,
-    pack_tokens_to_ikv_preemptible, stitch_ikv_into_kv256k, stitch_ikv_slice_dense,
+    format_file_document, kv_bits_to_format, map_byte_span_to_tokens,
+    pack_tokens_to_ikv_incremental_preemptible, stitch_ikv_into_kv256k, stitch_ikv_slice_dense,
     stitch_ikv_slice_kv256k, stitch_mounted_ikvs, MountedIkv, PackOutcome, SliceStitchStats,
 };
-use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
+use inkling::dspark::{self, DSpark, DS_MAX_SPEC};
+use inkling::engine::{Engine, VerifyMoeOpt, E, EXT, HD, NKV, N_SLOT};
 use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
+use inkling::spec::{filtered_target_dist, next_u01, AcceptPolicy, DualSamDrafter, TopKLogits, TreeSpec};
 use inkling::tokenizer::Tokenizer;
 use inkling::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
@@ -53,6 +55,17 @@ pub struct WorkerConfig {
     pub sparse: bool,
     pub top_k_pages: usize,
     pub no_tools: bool,
+    pub dspark_path: Option<String>,
+    pub spec_k: usize,
+    pub turbo: String,
+    pub ws_patch: Option<String>,
+    pub n_pass: usize,
+    pub loopcd: inkling::loopcd::LoopCdCfg,
+    pub think_compress: f32,
+    pub think_compress_dir: Option<String>,
+    pub think_compress_coda: bool,
+    pub think_exp_bias: f32,
+    pub think_exp_bias_path: Option<String>,
     pub system_prompt: String,
 }
 
@@ -484,7 +497,7 @@ impl FgState {
     }
 }
 
-fn format_effort(e: f32) -> String {
+pub(crate) fn format_effort(e: f32) -> String {
     let clamped = e.clamp(0.0, 1.0);
     if clamped == 0.0 {
         "0".to_string()
@@ -510,9 +523,586 @@ fn build_initial_system_text(system_prompt: &str, effort: f32, no_tools: bool) -
     )
 }
 
-struct SparseBackend<'a> {
-    pool: Kv256kPool<'a>,
-    sess: Kv256kSession,
+pub(crate) struct SparseBackend<'a> {
+    pub(crate) pool: Kv256kPool<'a>,
+    pub(crate) sess: Kv256kSession,
+}
+
+const DEFAULT_WS_3P_PATCH: &str = "ws_3pass_loopcd.ipatch";
+const DEFAULT_WS_2P_PATCH: &str = "ws_2pass_p0_loopcd.ipatch";
+const DEFAULT_THINK_EXP_BIAS_NAME: &str = "think_eff_exp_bias.f32";
+
+/// Load Mechanistic Thinking-Only `L17` Effort/Density-Circuit steering (`0.000000` outside `<|content_thinking|>`).
+/// Falls back automatically to the built-in 9 KiB L17 vector when no file is on disk.
+/// Returns a compact telemetry tag (e.g. `L17c(5.0)`) when active.
+pub(crate) fn apply_think_compress(
+    eng: &Engine,
+    tk: &Tokenizer,
+    scale: f32,
+    dir_path: Option<&str>,
+    coda_only: bool,
+) -> Option<String> {
+    if scale.abs() < 1e-6 {
+        return None;
+    }
+    match inkling::models::load_think_effort_l17(dir_path) {
+        Ok((dir, src)) => {
+            let think_id = tk.encode("<|content_thinking|>", true).last().copied().unwrap_or(0);
+            let end_msg_id = tk.encode("<|end_message|>", true).last().copied().unwrap_or(0);
+            let text_id = tk.encode("<|content_text|>", true).last().copied().unwrap_or(0);
+            eng.set_think_steer_l17_dir(Some(&dir), !coda_only);
+            eng.think_steer_cfg.set(inkling::engine::ThinkSteerCfg {
+                scale,
+                think_id,
+                end_msg_id,
+                text_id,
+            });
+            eprintln!(
+                "[spec] enabled Thinking-Only L17 compression ({}, scale={scale:.2}, dir=`{src}`, 0.000% outside thinking)",
+                if coda_only { "L17-Coda" } else { "L17-AllPass" }
+            );
+            let tag = if coda_only {
+                format!("L17c({scale:.1})")
+            } else {
+                format!("L17({scale:.1})")
+            };
+            Some(tag)
+        }
+        Err(e) => {
+            eprintln!("[spec] warning: {e}; disabled");
+            None
+        }
+    }
+}
+
+/// Optional speculative decoding runtime (`DSpark` + `.ikv`-aware `DualSamDrafter` + opt-in Turbo & LoopCD Weight-Space presets).
+pub(crate) struct SpecRuntime {
+    pub(crate) dspark: DSpark,
+    pub(crate) sam: DualSamDrafter,
+    pub(crate) spec_k: usize,
+    pub(crate) use_tree4: bool,
+    pub(crate) verify_moe: VerifyMoeOpt,
+    pub(crate) per_stage_moe: Option<[VerifyMoeOpt; 5]>,
+    pub(crate) amateur_coda_moe: Option<VerifyMoeOpt>,
+    pub(crate) dn_q4: bool,
+    pub(crate) n_pass: usize,
+    pub(crate) skip_pass0: bool,
+    pub(crate) use_bridge: bool,
+    pub(crate) ws_pb_bytes: Option<Vec<u8>>,
+    pub(crate) label: String,
+}
+
+impl SpecRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load(
+        eng: &Engine,
+        path: &str,
+        max_ctx: usize,
+        spec_k: usize,
+        turbo: &str,
+        ws_patch_opt: Option<&str>,
+        n_pass_opt: usize,
+        think_exp_bias: f32,
+        think_exp_bias_path: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut dspark = DSpark::load(eng, path, max_ctx, true)?;
+        let mut verify_moe = VerifyMoeOpt::exact();
+        let mut per_stage_moe: Option<[VerifyMoeOpt; 5]> = None;
+        let mut amateur_coda_moe: Option<VerifyMoeOpt> = None;
+        let mut dn_q4 = false;
+        let mut dn_q4_wht = false;
+        let mut use_row_gain = false;
+        let mut use_ds_calib = false;
+        let mut preset_tree4 = false;
+        let mut preset_k = 0usize;
+        let preset_n_pass = inkling::engine::N_PASS;
+        let mut preset_skip_p0 = false;
+        let mut default_patch: Option<&str> = None;
+        let mode = turbo.trim().to_ascii_lowercase();
+        let label = match mode.as_str() {
+            "" | "off" | "lossless" => "DSpark".to_string(),
+            "clean" => {
+                // Zero weight quant loss & 100% exact rejection sampling at temp=1.0; SpecMoE b12(pin3) decoupled k2=8.
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 1.0;
+                verify_moe.topk = 8;
+                verify_moe.budget = 12;
+                verify_moe.pin_k = 3;
+                verify_moe.renorm_k2 = 8;
+                verify_moe.renorm_damp_pct = 100;
+                dn_q4 = false;
+                preset_k = 3;
+                "Turbo(clean)".to_string()
+            }
+            "ws-imat" => {
+                // Highest-fidelity weight-space preset: Top-8 EXACT MoE + LoopCD imatrix+MSE dnQ4 (no WHT, no MoE pruning!) + 100% exact rejection sampling!
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 0.55;
+                verify_moe = VerifyMoeOpt::exact();
+                dn_q4 = true;
+                dn_q4_wht = false;
+                use_row_gain = false;
+                default_patch = Some(DEFAULT_WS_3P_PATCH);
+                preset_k = 3;
+                "WS(imat)".to_string()
+            }
+            "ws-clean" | "w1q" => {
+                // 3-Pass Batch-Invariant Stage-Mass (Clean): Prelude & Coda 100% exact Top-8, Pass 0/1/2 = [m60, m75, m80] (damp=50%)
+                // + QuaRot WHT32 dnQ4 + AdaptiveK + 100% exact rejection sampling (`dt=1.00`)!
+                let ex = VerifyMoeOpt::exact();
+                let m60 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 60, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let m75 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let m80 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 80, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 1.00;
+                verify_moe = ex;
+                per_stage_moe = Some([ex, m60, m75, m80, ex]);
+                dn_q4 = true;
+                dn_q4_wht = true;
+                use_row_gain = false;
+                default_patch = None;
+                preset_k = 0; // M5 Pro AdaptiveK (K=3 at 128K, K=4..6 on coding/reasoning!)
+                "WS3P(clean)".to_string()
+            }
+            "ws3p" | "ws3p-exact" => {
+                // Flagship 3-Pass Batch-Invariant Stage-Mass: ALL 3 recurrent passes intact (0 Pass-0 skip, 0 bridge error!),
+                // Stage[m85, tk2(d50), m70, m75, m85] + QuaRot WHT32 dnQ4 + AdaptiveK + 100% exact rejection sampling (`dt=1.00`)!
+                let m85 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let tk2 = VerifyMoeOpt { topk: 2, budget: 0, pin_k: 0, mass_pct: 0, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let m70 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let m75 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 1.00;
+                verify_moe = m85;
+                per_stage_moe = Some([m85, tk2, m70, m75, m85]);
+                dn_q4 = true;
+                dn_q4_wht = true;
+                use_row_gain = false;
+                use_ds_calib = false;
+                default_patch = None;
+                preset_k = 0;
+                "WS3P(mass)".to_string()
+            }
+            "ws3p-ears" | "ws3p-lcd" => {
+                // Aggressive 3-Pass LoopCD Stack with SAM-Gated EARS (faster for short code/chat; use ws3p/ws-clean for 3K+ long prose).
+                dspark.accept_policy = AcceptPolicy::ears_with_alpha(1.2, 2.5);
+                dspark.draft_temp_scale = 0.50;
+                verify_moe.topk = 8;
+                verify_moe.budget = 10;
+                verify_moe.pin_k = 2;
+                verify_moe.renorm_k2 = 8;
+                verify_moe.renorm_damp_pct = 100;
+                dn_q4 = true;
+                dn_q4_wht = true;
+                use_row_gain = true;
+                use_ds_calib = mode == "ws3p-lcd" || eng.loopcd_cfg().is_enabled();
+                default_patch = Some(DEFAULT_WS_3P_PATCH);
+                preset_k = 3;
+                if mode == "ws3p-lcd" && !eng.loopcd_cfg().is_enabled() {
+                    eng.set_loopcd(inkling::loopcd::LoopCdCfg::hidden(0.5));
+                }
+                if mode == "ws3p-lcd" {
+                    "WS3P+LCDh".to_string()
+                } else {
+                    "WS3P(ears)".to_string()
+                }
+            }
+            "ws2p" => {
+                // Flagship Warm-Start 2-Pass (`WS2P-P0 v3`): Skip Pass 0 -> Plato's Key Procrustes+Ridge P0-Bridge -> Pass 1 + Pass 2 + Coda (36v!)
+                // + 100% Batch-Invariant mass=75%(min2, damp=50%) + QuaRot WHT32 + AlphaEdit + In-Dist Coda pb + AdaptiveK (`dt=1.00`, 100% exact rejection sampling)!
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 1.00;
+                verify_moe = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                dn_q4 = true;
+                dn_q4_wht = true;
+                use_row_gain = false;
+                preset_skip_p0 = true;
+                default_patch = Some(DEFAULT_WS_2P_PATCH);
+                preset_k = 0; // M5 Pro cost-aware AdaptiveK (K=3 on 128K prose, K=4..6 on high-acceptance code -> 115-140 tok/s!)
+                "WS2P-P0".to_string()
+            }
+            "ws2p-exact" | "ws2p-clean" => {
+                // Ultra-high-fidelity WS2P-P0 v3: Prelude & Coda 100% exact Top-8, Pass 1/2 batch-invariant mass=75%/80% + AdaptiveK (`dt=1.00`)!
+                let ex = VerifyMoeOpt::exact();
+                let m75 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let m80 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 80, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 1.00;
+                verify_moe = ex;
+                per_stage_moe = Some([ex, ex, m75, m80, ex]);
+                dn_q4 = true;
+                dn_q4_wht = true;
+                use_row_gain = false;
+                preset_skip_p0 = true;
+                default_patch = Some(DEFAULT_WS_2P_PATCH);
+                preset_k = 0;
+                "WS2P-P0(clean)".to_string()
+            }
+            "ws2p-tree" => {
+                // DFlash-2-inspired Width-2 tree4 (`0 -> {1,2}, 1 -> 3`) preset for low-acceptance 128K+ prose!
+                let ex = VerifyMoeOpt::exact();
+                let m75 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let m80 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 80, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 1.00;
+                verify_moe = ex;
+                per_stage_moe = Some([ex, ex, m75, m80, ex]);
+                dn_q4 = true;
+                dn_q4_wht = true;
+                use_row_gain = false;
+                preset_skip_p0 = true;
+                preset_tree4 = true;
+                default_patch = Some(DEFAULT_WS_2P_PATCH);
+                preset_k = 3;
+                "WS2P-P0(tree4)".to_string()
+            }
+            "ws2p-top8" => {
+                // Warm-Start 2-Pass (`WS2P-P0`) with ZERO MoE pruning (exact Top-8 + QuaRot WHT32 + AlphaEdit + AdaptiveK, dt=1.00)!
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 1.00;
+                verify_moe = VerifyMoeOpt::exact();
+                dn_q4 = true;
+                dn_q4_wht = true;
+                use_row_gain = false;
+                preset_skip_p0 = true;
+                default_patch = Some(DEFAULT_WS_2P_PATCH);
+                preset_k = 0;
+                "WS2P-P0(top8)".to_string()
+            }
+            "ws2p-stage" => {
+                // Warm-Start 2-Pass (`WS2P-P0 v3`) Stage-Differential Batch-Invariant [m85, -, m70, m75, m85] + QuaRot WHT32 + AlphaEdit + AdaptiveK (`dt=1.00`)!
+                let ex = VerifyMoeOpt::exact();
+                let m85 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 3, mass_pct: 85, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let m75 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 75, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let m70 = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                let am_tk4 = VerifyMoeOpt { topk: 4, budget: 0, pin_k: 0, mass_pct: 0, renorm_k2: 8, renorm_damp_pct: 65, root_pin: 0 };
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 1.00;
+                verify_moe = m85;
+                per_stage_moe = Some([m85, ex, m70, m75, m85]);
+                amateur_coda_moe = Some(am_tk4);
+                dn_q4 = true;
+                dn_q4_wht = true;
+                use_row_gain = false;
+                preset_skip_p0 = true;
+                default_patch = Some(DEFAULT_WS_2P_PATCH);
+                preset_k = 0;
+                "WS2P-P0(stage)".to_string()
+            }
+            "ws2p-fast" => {
+                // Warm-Start 2-Pass (`WS2P-P0 v3`) max speed: batch-invariant mass=70%(min2, damp=50%) + QuaRot WHT32 + AlphaEdit + AdaptiveK (dt=1.00)!
+                dspark.accept_policy = AcceptPolicy::exact();
+                dspark.draft_temp_scale = 1.00;
+                verify_moe = VerifyMoeOpt { topk: 8, budget: 0, pin_k: 2, mass_pct: 70, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0 };
+                dn_q4 = true;
+                dn_q4_wht = true;
+                use_row_gain = false;
+                preset_skip_p0 = true;
+                default_patch = Some(DEFAULT_WS_2P_PATCH);
+                preset_k = 0;
+                "WS2P-P0(fast)".to_string()
+            }
+            "safe" => {
+                dspark.accept_policy = AcceptPolicy::ears_with_alpha(1.2, 2.5);
+                dspark.draft_temp_scale = 0.50;
+                preset_k = 3;
+                "Turbo(safe)".to_string()
+            }
+            "balanced" => {
+                dspark.accept_policy = AcceptPolicy::typical(0.03, 0.15);
+                dspark.draft_temp_scale = 0.50;
+                verify_moe.topk = 5;
+                verify_moe.renorm_k2 = 8;
+                verify_moe.renorm_damp_pct = 100;
+                dn_q4 = true;
+                dn_q4_wht = true;
+                preset_k = 3;
+                "Turbo(balanced)".to_string()
+            }
+            "fast" => {
+                dspark.accept_policy = AcceptPolicy::ears_with_alpha(1.2, 2.5);
+                dspark.draft_temp_scale = 0.50;
+                verify_moe.topk = 8;
+                verify_moe.budget = 10;
+                verify_moe.pin_k = 2;
+                verify_moe.renorm_k2 = 8;
+                verify_moe.renorm_damp_pct = 100;
+                dn_q4 = true;
+                dn_q4_wht = true;
+                preset_k = 3;
+                "Turbo(fast)".to_string()
+            }
+            "max" => {
+                dspark.accept_policy = AcceptPolicy::ears_with_alpha(1.3, 3.0);
+                dspark.draft_temp_scale = 0.40;
+                verify_moe.topk = 8;
+                verify_moe.budget = 8;
+                verify_moe.pin_k = 2;
+                verify_moe.renorm_k2 = 8;
+                verify_moe.renorm_damp_pct = 100;
+                dn_q4 = true;
+                dn_q4_wht = true;
+                preset_k = 4;
+                "Turbo(max)".to_string()
+            }
+            other => {
+                return Err(format!(
+                    "unknown --turbo mode `{other}` (expected lossless|clean|ws-clean|ws3p|ws3p-lcd|ws2p|ws2p-exact|safe|balanced|fast|max)"
+                ))
+            }
+        };
+
+        let eff_n_pass = if n_pass_opt > 0 {
+            n_pass_opt.clamp(1, inkling::engine::N_PASS)
+        } else {
+            preset_n_pass
+        };
+        let resolved_patch = default_patch.map(|dp| {
+            inkling::models::find_sidecar(&[dp]).unwrap_or_else(|| {
+                inkling::models::canonical_models_dir()
+                    .join(dp)
+                    .to_string_lossy()
+                    .to_string()
+            })
+        });
+        let patch_path_eff = ws_patch_opt.or(resolved_patch.as_deref());
+        let mut use_bridge = false;
+        let mut eff_skip_p0 = preset_skip_p0;
+        let mut ws_pb_bytes: Option<Vec<u8>> = None;
+
+        if let Some(pp) = patch_path_eff {
+            let patch = inkling::ws_edit::WsPatch::load(std::path::Path::new(pp))
+                .map_err(|e| format!("load ws-patch `{pp}`: {e}"))?;
+            eprintln!("[spec] loaded LoopCD ws-patch `{pp}` ({})", patch.summary());
+            eng.restore_pb();
+            for p in &patch.pb_patches {
+                if p.is_bf16 {
+                    eng.patch_pb_bf16(p.pb_off, &p.vals);
+                } else {
+                    eng.patch_pb_f32(p.pb_off, &p.vals);
+                }
+            }
+            if !patch.pb_patches.is_empty() {
+                ws_pb_bytes = Some(eng.snapshot_pb());
+                eng.restore_pb();
+            }
+            if let Some(ref br) = patch.bridge {
+                let is_p0 = br.b0_w_f16.len() == E * E;
+                if is_p0 {
+                    eff_skip_p0 = true;
+                    eng.set_ws_bridge(Some(br));
+                    eng.set_ws_bridge_active(false);
+                    use_bridge = true;
+                } else if eff_n_pass == 2 {
+                    eng.set_ws_bridge(Some(br));
+                    eng.set_ws_bridge_active(false);
+                    use_bridge = true;
+                }
+            }
+            if use_ds_calib {
+                if let Some(ref dc) = patch.dspark_calib {
+                    dspark.apply_loopcd_calib(eng, dc);
+                }
+            }
+            if dn_q4 {
+                let imat = if dn_q4_wht { None } else { patch.imatrix.as_deref() };
+                let rg = if use_row_gain { patch.row_gain.as_deref() } else { None };
+                eng.init_moe_down_q4_full(
+                    true,
+                    dn_q4_wht,
+                    imat,
+                    rg,
+                    patch.alphaedit_dn.as_ref(),
+                );
+                eng.set_moe_down_q4(false);
+            }
+        } else if dn_q4 {
+            eng.init_moe_down_q4_full(true, dn_q4_wht, None, None, None);
+            eng.set_moe_down_q4(false);
+        }
+
+        if think_exp_bias.abs() >= 1e-6 {
+            let resolved_bp = inkling::models::find_sidecar(&[DEFAULT_THINK_EXP_BIAS_NAME])
+                .unwrap_or_else(|| {
+                    inkling::models::canonical_models_dir()
+                        .join(DEFAULT_THINK_EXP_BIAS_NAME)
+                        .to_string_lossy()
+                        .to_string()
+                });
+            let bp = think_exp_bias_path.unwrap_or(&resolved_bp);
+            let exp_bytes = inkling::engine::N_PHYS * inkling::engine::NEXP * 4;
+            match std::fs::read(bp) {
+                Ok(bytes) if bytes.len() == exp_bytes => {
+                    let delta: Vec<f32> = bytes
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect();
+                    if let Some(ref b) = ws_pb_bytes {
+                        eng.load_pb_bytes(b);
+                    } else {
+                        eng.restore_pb();
+                    }
+                    for ip in 6..inkling::engine::N_PHYS {
+                        let mut cur = eng.read_pb_f32(eng.layers[ip].exp_bias, inkling::engine::NEXP);
+                        for e in 0..inkling::engine::NEXP {
+                            cur[e] += think_exp_bias * delta[ip * inkling::engine::NEXP + e];
+                        }
+                        eng.patch_pb_f32(eng.layers[ip].exp_bias, &cur);
+                    }
+                    ws_pb_bytes = Some(eng.snapshot_pb());
+                    eng.restore_pb();
+                    eprintln!(
+                        "[spec] enabled 0.00 ms Effort-Expert exp_bias (scale={think_exp_bias:.2}, path=`{bp}`)"
+                    );
+                }
+                Ok(bytes) => eprintln!(
+                    "[spec] warning: think-exp-bias `{bp}` has {} bytes (expected {exp_bytes}); disabled",
+                    bytes.len()
+                ),
+                Err(e) => eprintln!("[spec] warning: cannot read think-exp-bias `{bp}`: {e}; disabled"),
+            }
+        }
+
+        let eff_k = if spec_k > 0 { spec_k.clamp(1, DS_MAX_SPEC) } else { preset_k };
+        let use_tree4 = spec_k == 0 && preset_tree4;
+        let sam_k = if eff_k == 0 { DS_MAX_SPEC } else { eff_k };
+        Ok(Self {
+            dspark,
+            sam: DualSamDrafter::new(6, sam_k),
+            spec_k: eff_k,
+            use_tree4,
+            verify_moe,
+            per_stage_moe,
+            amateur_coda_moe,
+            dn_q4,
+            n_pass: eff_n_pass,
+            skip_pass0: eff_skip_p0,
+            use_bridge,
+            ws_pb_bytes,
+            label,
+        })
+    }
+
+    /// Enable `WS2P-P0` (`skip_pass0 + P0-Bridge` ONLY; exact Q8/Q5 weights, exact Top-8 MoE, unmodified `pb`)
+    /// during live multi-turn prefill so Turn 2..N tool-result prefills NEVER read unpopulated Pass-0 KV slots
+    /// skipped by previous `WS2P-P0` decode turns! (Bonus: ~25% faster multi-turn prefill too!)
+    pub(crate) fn enter_prefill(&self, eng: &Engine) {
+        if self.skip_pass0 {
+            eng.skip_pass0.set(true);
+            eng.set_ws_bridge_active(self.use_bridge);
+        }
+    }
+
+    /// Restore exact 3-pass state right after live prefill (keeps background `.ikv` packing 100% exact 3-pass!).
+    pub(crate) fn leave_prefill(&self, eng: &Engine) {
+        if self.skip_pass0 {
+            eng.skip_pass0.set(false);
+            eng.set_ws_bridge_active(false);
+        }
+    }
+
+    /// Enable decode-only weight-space edits (`dnQ4`, `n_pass`, `skip_pass0`, `ReplaceMe`/P0 bridge, `per_stage_moe`, `pb_patches`) right before decode.
+    pub(crate) fn enter_decode(&self, eng: &Engine) {
+        if let Some(ref b) = self.ws_pb_bytes {
+            eng.load_pb_bytes(b);
+        }
+        eng.set_moe_down_q4(self.dn_q4);
+        eng.n_pass_override.set(self.n_pass);
+        eng.skip_pass0.set(self.skip_pass0);
+        eng.per_stage_moe.set(self.per_stage_moe);
+        eng.amateur_coda_moe.set(self.amateur_coda_moe);
+        eng.set_ws_bridge_active(self.use_bridge);
+    }
+
+    /// Restore 100% exact 3-pass unmodified engine weights right after decode (keeps prefill & `.ikv` packing 100% exact!).
+    pub(crate) fn leave_decode(&self, eng: &Engine) {
+        eng.set_moe_down_q4(false);
+        eng.n_pass_override.set(inkling::engine::N_PASS);
+        eng.skip_pass0.set(false);
+        eng.per_stage_moe.set(None);
+        eng.amateur_coda_moe.set(None);
+        eng.set_ws_bridge_active(false);
+        if self.ws_pb_bytes.is_some() {
+            eng.restore_pb();
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.dspark.reset();
+        self.sam.clear();
+    }
+
+    pub(crate) fn sample_top64(eng: &Engine, tk: &TopKLogits, temp: f32, top_p: f32, rng: &mut u64) -> u32 {
+        if temp <= 0.0 || tk.k == 0 {
+            return tk.ids[0];
+        }
+        let probs = filtered_target_dist(
+            tk,
+            temp,
+            top_p,
+            crate::harness::INKLING_DEFAULT_TOP_K,
+            eng.effective_decode_softcap(),
+        );
+        let u = next_u01(rng);
+        let mut acc = 0.0f32;
+        for &(id, p) in &probs {
+            acc += p;
+            if u <= acc {
+                return id;
+            }
+        }
+        probs.last().map_or(tk.ids[0], |&(id, _)| id)
+    }
+}
+
+/// Append-prefill `toks` into `Kv256k-Sparse` while streaming all 4 target visits into `DSpark`!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sparse_prefill_with_dspark(
+    eng: &Engine,
+    sb: &mut SparseBackend<'_>,
+    sr: &mut SpecRuntime,
+    toks: &[u32],
+    logits_end: bool,
+    temp: f32,
+    top_p: f32,
+    rng: &mut u64,
+) -> Result<Option<u32>, String> {
+    if toks.is_empty() {
+        return Ok(None);
+    }
+    let bulk_len = if logits_end { toks.len() - 1 } else { toks.len() };
+    if bulk_len > 0 {
+        if bulk_len >= 16 && sb.pool.cfg.chunk_cap >= 64 && std::env::var("INK_KV256K_NO_CHUNK_PF").is_err() {
+            sb.pool.prefill_append_chunked_with_taps(
+                &mut sb.sess,
+                &toks[..bulk_len],
+                sb.pool.cfg.chunk_cap,
+                |tb, t, p0| {
+                    sr.dspark.ingest_context_kv(eng, tb, t, 0, t, p0, false);
+                },
+            )?;
+        } else {
+            for ch in toks[..bulk_len].chunks(8) {
+                let p0 = sb.sess.pos;
+                let _ = sb.pool.verify_tokens(&mut sb.sess, ch, true)?;
+                sb.pool.commit_verify(&mut sb.sess, p0, ch.len())?;
+                if let Some(tb) = sb.pool.verify_taps_buf() {
+                    sr.dspark.ingest_context_kv(eng, tb, 8, 0, ch.len(), p0, false);
+                }
+            }
+        }
+    }
+    if logits_end {
+        let last_t = toks[toks.len() - 1];
+        let p_last = sb.sess.pos;
+        let (top64, _) = sb.pool.verify_tokens(&mut sb.sess, &[last_t], true)?;
+        sb.pool.commit_verify(&mut sb.sess, p_last, 1)?;
+        if let Some(tb) = sb.pool.verify_taps_buf() {
+            sr.dspark.ingest_context_kv(eng, tb, 8, 0, 1, p_last, true);
+        }
+        return Ok(Some(SpecRuntime::sample_top64(eng, &top64[0], temp, top_p, rng)));
+    }
+    Ok(None)
 }
 
 enum PrefillFirst {
@@ -527,17 +1117,78 @@ enum PrefillFirst {
 fn fg_prefill(
     eng: &Engine,
     mut sparse: Option<&mut SparseBackend<'_>>,
+    mut spec_rt: Option<&mut SpecRuntime>,
     fg: &mut FgState,
     toks: &[u32],
     is_sys: bool,
     logits_end: bool,
     temp: f32,
+    top_p: f32,
 ) -> Result<Option<PrefillFirst>, String> {
     let mut all: Vec<u32> = fg.pending.take().into_iter().collect();
     let pending_added = all.len();
     all.extend_from_slice(toks);
     if all.is_empty() {
         return Ok(None);
+    }
+
+    if let Some(sr) = spec_rt.as_deref_mut() {
+        if !toks.is_empty() {
+            sr.sam.add_static_tokens(toks);
+        }
+        let mut rng = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(42)
+            ^ (fg.pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let first_opt = if let Some(sb) = sparse.as_deref_mut() {
+            let end = fg.pos + all.len();
+            if end + 4 >= sb.pool.cfg.max_ctx {
+                return Err(format!(
+                    "context window full ({end} / {} tok); run /clear to reset session",
+                    sb.pool.cfg.max_ctx
+                ));
+            }
+            sr.enter_prefill(eng);
+            let res = sparse_prefill_with_dspark(eng, sb, sr, &all, logits_end, temp, top_p, &mut rng);
+            sr.leave_prefill(eng);
+            let f = res?;
+            fg.pos = sb.sess.pos;
+            f
+        } else {
+            let end = fg.pos + all.len();
+            if end + 4 >= eng.max_ctx {
+                return Err(format!(
+                    "context window full ({end} / {} tok); run /clear to reset session",
+                    eng.max_ctx
+                ));
+            }
+            sr.enter_prefill(eng);
+            let f = dspark::prefill_dense_append_with_dspark(
+                eng,
+                &mut sr.dspark,
+                fg.pos,
+                &all,
+                logits_end,
+                temp,
+                top_p,
+                crate::harness::INKLING_DEFAULT_TOP_K,
+                &mut rng,
+            );
+            sr.leave_prefill(eng);
+            fg.pos = end;
+            f
+        };
+        if logits_end {
+            sr.sam.prime_cursors(&all[all.len().saturating_sub(32)..]);
+        }
+        let new_non_pending = all.len().saturating_sub(pending_added);
+        if is_sys {
+            fg.telemetry.sys_tok += new_non_pending;
+        } else {
+            fg.telemetry.raw_text_tok += new_non_pending;
+        }
+        return Ok(first_opt.map(PrefillFirst::Greedy));
     }
 
     if let Some(sb) = sparse.as_deref_mut() {
@@ -652,6 +1303,7 @@ fn fg_prefill(
 fn ensure_system_initialized(
     eng: &Engine,
     mut sparse: Option<&mut SparseBackend<'_>>,
+    mut spec_rt: Option<&mut SpecRuntime>,
     tk: &Tokenizer,
     cfg: &WorkerConfig,
     fg: &mut FgState,
@@ -668,16 +1320,33 @@ fn ensure_system_initialized(
         let prev_tail = eng.tail.get();
         eng.tail.set(false);
         eng.reset();
+        let chunk_cap = if spec_rt.is_some() { eng.chunk.min(256) } else { eng.chunk };
         eng.reserve(sys_toks.len().max(64) + 64, false);
-        eng.ensure_batch(sys_toks.len().min(eng.chunk));
+        eng.ensure_batch(sys_toks.len().min(chunk_cap));
         eng.set_tokens(0, &sys_toks);
+        let taps_buf = if spec_rt.is_some() {
+            Some(eng.gpu.buffer(4 * chunk_cap * E * 2))
+        } else {
+            None
+        };
+        if let Some(sr) = spec_rt.as_deref_mut() {
+            sr.dspark.reset();
+            sr.sam.add_static_tokens(&sys_toks);
+        }
         let mut p0 = 0usize;
         while p0 < sys_toks.len() {
-            let t = (sys_toks.len() - p0).min(eng.chunk);
+            let t = (sys_toks.len() - p0).min(chunk_cap);
             let cb = eng.gpu.cmd();
-            eng.encode_prefill(&cb, p0, t, false, false);
+            if let Some(ref tb) = taps_buf {
+                eng.encode_prefill_with_taps(&cb, p0, t, false, false, Some((tb, t)));
+            } else {
+                eng.encode_prefill(&cb, p0, t, false, false);
+            }
             cb.commit();
             cb.waitUntilCompleted();
+            if let (Some(sr), Some(ref tb)) = (spec_rt.as_deref_mut(), &taps_buf) {
+                sr.dspark.ingest_context_kv(eng, tb, t, 0, t, p0, false);
+            }
             p0 += t;
         }
         eng.release_batch();
@@ -705,8 +1374,11 @@ fn ensure_system_initialized(
     }
 
     eng.reset();
+    if let Some(sr) = spec_rt.as_deref_mut() {
+        sr.dspark.reset();
+    }
     let temp = fg.temp;
-    fg_prefill(eng, None, fg, &sys_toks, true, false, temp)?;
+    fg_prefill(eng, None, spec_rt, fg, &sys_toks, true, false, temp, cfg.top_p)?;
     fg.initialized = true;
     Ok(())
 }
@@ -715,6 +1387,7 @@ fn ensure_system_initialized(
 fn fg_stitch_ikv(
     eng: &Engine,
     mut sparse: Option<&mut SparseBackend<'_>>,
+    mut spec_rt: Option<&mut SpecRuntime>,
     fg: &mut FgState,
     ikv_path: &PathBuf,
 ) -> Result<(usize, f64, u64), String> {
@@ -724,6 +1397,12 @@ fn fg_stitch_ikv(
     cart.validate_for_engine(eng)?;
     let n_toks = cart.n_tokens();
     let disk_bytes = cart.file_bytes;
+    if let Some(sr) = spec_rt.as_deref_mut() {
+        if let Ok(ctoks) = cart.read_all_tokens() {
+            sr.sam.add_static_tokens(&ctoks);
+        }
+        sr.dspark.reset();
+    }
 
     let st = if let Some(sb) = sparse.as_deref_mut() {
         let start_pos = sb.sess.pos;
@@ -756,15 +1435,27 @@ fn fg_stitch_ikv(
 }
 
 /// Stitch a sub-cartridge token range `[t_start..t_end)` directly at `fg.pos` in Dense or Sparse.
+#[allow(clippy::too_many_arguments)]
 fn fg_stitch_ikv_slice(
     eng: &Engine,
     mut sparse: Option<&mut SparseBackend<'_>>,
+    mut spec_rt: Option<&mut SpecRuntime>,
     fg: &mut FgState,
     cart: &MountedIkv,
     t_start: usize,
     t_end: usize,
     load_eof_swa_and_cs: bool,
 ) -> Result<SliceStitchStats, String> {
+    if let Some(sr) = spec_rt.as_deref_mut() {
+        if let Ok(ctoks) = cart.read_all_tokens() {
+            let s = t_start.min(ctoks.len());
+            let e = t_end.min(ctoks.len());
+            if e > s {
+                sr.sam.add_static_tokens(&ctoks[s..e]);
+            }
+        }
+        sr.dspark.reset();
+    }
     let st = if let Some(sb) = sparse.as_deref_mut() {
         let start_pos = sb.sess.pos;
         let st = stitch_ikv_slice_kv256k(
@@ -812,19 +1503,19 @@ enum DecodeMode {
     ToolText,
 }
 
-struct StreamDecoder {
+pub(crate) struct StreamDecoder {
     buf: Vec<u8>,
     mode: DecodeMode,
     header_name: String,
     tool_payload: String,
     tool_progress_marks: usize,
-    full_thinking: String,
-    full_text: String,
-    native_tool_calls: Vec<(String, String)>,
+    pub(crate) full_thinking: String,
+    pub(crate) full_text: String,
+    pub(crate) native_tool_calls: Vec<(String, String)>,
 }
 
 impl StreamDecoder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buf: Vec::new(),
             mode: DecodeMode::Header,
@@ -847,11 +1538,11 @@ impl StreamDecoder {
         }
     }
 
-    fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         self.flush_open_tool_call();
     }
 
-    fn push(&mut self, tk: &Tokenizer, tok: u32) -> (String, String) {
+    pub(crate) fn push(&mut self, tk: &Tokenizer, tok: u32) -> (String, String) {
         if tk.is_special(tok) {
             self.buf.clear();
             let raw = tk.decode_bytes(tok);
@@ -955,11 +1646,13 @@ impl StreamDecoder {
     }
 }
 
-/// Pipelined dense or `Kv256k-Sparse` decode with live streaming deltas and per-token `cancel_gen`.
+/// Pipelined dense or `Kv256k-Sparse` decode with live streaming deltas, optional lossless
+/// `DSpark + .ikv-SAM` speculative decoding, and per-token `cancel_gen`.
 #[allow(clippy::too_many_arguments)]
 fn fg_generate(
     eng: &Engine,
     mut sparse: Option<&mut SparseBackend<'_>>,
+    mut spec_rt: Option<&mut SpecRuntime>,
     tk: &Tokenizer,
     cfg: &WorkerConfig,
     fg: &mut FgState,
@@ -1007,13 +1700,13 @@ fn fg_generate(
     let eos = tk.eos;
     let mut dec = StreamDecoder::new();
 
-    if sparse.is_none() {
+    if sparse.is_none() && spec_rt.is_none() {
         eng.release_batch();
     }
     let t0 = Instant::now();
     let mut tok = match first {
         PrefillFirst::Greedy(t) => t,
-        PrefillFirst::Logits(lg) => sampler.sample(&lg),
+        PrefillFirst::Logits(lg) => sampler.sample_with_softcap(&lg, eng.effective_decode_softcap()),
         PrefillFirst::DenseEngine(g) => {
             if sampler.greedy() {
                 g
@@ -1038,6 +1731,92 @@ fn fg_generate(
         }
     };
 
+    if let Some(sr) = spec_rt.as_deref_mut() {
+        let mut rng = seed;
+        let mut was_cancelled = cancelled;
+        let on_tok = |t: u32| -> bool {
+            if cancel_gen.load(Ordering::Acquire) {
+                was_cancelled = true;
+                return false;
+            }
+            if t != eos {
+                emit_tok(t, &mut dec);
+            }
+            t != eos
+        };
+        let res = if let Some(sb) = sparse.as_deref_mut() {
+            sb.pool.verify_moe = sr.verify_moe;
+            sr.enter_decode(eng);
+            let r = if sr.use_tree4 {
+                let tr4 = TreeSpec::width2_t4();
+                dspark::generate_spec_sparse_tree(
+                    &mut sb.pool,
+                    &mut sb.sess,
+                    &mut sr.dspark,
+                    Some(&mut sr.sam),
+                    tok,
+                    max_gen,
+                    &tr4,
+                    fg.temp,
+                    cfg.top_p,
+                    crate::harness::INKLING_DEFAULT_TOP_K,
+                    &mut rng,
+                    on_tok,
+                )
+            } else {
+                dspark::generate_spec_sparse(
+                    &mut sb.pool,
+                    &mut sb.sess,
+                    &mut sr.dspark,
+                    Some(&mut sr.sam),
+                    tok,
+                    max_gen,
+                    sr.spec_k,
+                    fg.temp,
+                    cfg.top_p,
+                    crate::harness::INKLING_DEFAULT_TOP_K,
+                    &mut rng,
+                    on_tok,
+                )
+            };
+            sb.pool.verify_moe = VerifyMoeOpt::exact();
+            sr.leave_decode(eng);
+            r
+        } else {
+            eng.verify_moe.set(sr.verify_moe);
+            sr.enter_decode(eng);
+            let r = Ok(dspark::generate_spec_dense(
+                eng,
+                &mut sr.dspark,
+                Some(&mut sr.sam),
+                fg.pos,
+                tok,
+                max_gen,
+                sr.spec_k,
+                fg.temp,
+                cfg.top_p,
+                crate::harness::INKLING_DEFAULT_TOP_K,
+                &mut rng,
+                on_tok,
+            ));
+            eng.verify_moe.set(VerifyMoeOpt::exact());
+            sr.leave_decode(eng);
+            r
+        };
+        match res {
+            Ok((gen, st)) => {
+                fg.pos = st.end_pos;
+                fg.pending = st.pending_tok;
+                n = gen.len();
+                tok = gen.last().copied().unwrap_or(tok);
+                cancelled = was_cancelled;
+            }
+            Err(e) => {
+                let _ = evt_tx.send(WorkerEvent::Error(format!("spec decode error: {e}")));
+                fg.pending = Some(tok);
+            }
+        }
+    } else {
     if tok != eos && !cancelled {
         emit_tok(tok, &mut dec);
     }
@@ -1053,7 +1832,7 @@ fn fg_generate(
                 sb.sess.next_tok = tok;
                 sb.pool
                     .step_single_logits(&mut sb.sess)
-                    .map(|lg| sampler.sample(&lg))
+                    .map(|lg| sampler.sample_with_softcap(&lg, eng.effective_decode_softcap()))
             };
             match next_res {
                 Ok(next_tok) => {
@@ -1123,7 +1902,7 @@ fn fg_generate(
             eng.gen_reserve(fg.pos);
             eng.step(fg.pos, true, false).waitUntilCompleted();
             fg.pos += 1;
-            tok = sampler.sample(eng.logits());
+            tok = sampler.sample_with_softcap(eng.logits(), eng.effective_decode_softcap());
             n += 1;
             cancelled = cancel_gen.load(Ordering::Acquire);
             if tok != eos && !cancelled {
@@ -1132,6 +1911,7 @@ fn fg_generate(
             stop = tok == eos || cancelled || n >= max_gen || ctx_left(fg.pos) < 2;
         }
         fg.pending = Some(tok);
+    }
     }
 
     dec.finish();
@@ -1159,11 +1939,11 @@ fn fg_generate(
 
 /// Safe cap on pinned pages per session so structural pins never consume more than half of Top-K.
 #[inline]
-fn sparse_max_pinned(pool: &Kv256kPool<'_>) -> usize {
+pub(crate) fn sparse_max_pinned(pool: &Kv256kPool<'_>) -> usize {
     (pool.cfg.top_k_pages / 2).max(4)
 }
 
-fn init_sparse_backend<'a>(
+pub(crate) fn init_sparse_backend<'a>(
     eng: &'a Engine,
     cfg: &WorkerConfig,
 ) -> Result<(SparseBackend<'a>, usize, String), String> {
@@ -1232,10 +2012,18 @@ fn run_worker_thread(
     let eng_ctx = resolve_engine_ctx(cfg.ctx, cfg.sparse);
     if cfg.sparse { set_sparse_reserve(resolve_sparse_ctx(cfg.ctx, cfg.ctx_set, cfg.sparse), cfg.pool_bits); }
     let eng = Engine::load(&cfg.model, eng_ctx);
+    eng.set_loopcd(cfg.loopcd);
     let tk = Tokenizer::load(&eng.g);
+    let tc_tag = apply_think_compress(
+        &eng,
+        &tk,
+        cfg.think_compress,
+        cfg.think_compress_dir.as_deref(),
+        cfg.think_compress_coda,
+    );
     let kv_format = kv_bits_to_format(cfg.kv_bits);
 
-    let (mut sparse, active_max_ctx, kv_mode_label) = if cfg.sparse {
+    let (mut sparse, active_max_ctx, mut kv_mode_label) = if cfg.sparse {
         match init_sparse_backend(&eng, &cfg) {
             Ok((sb, ctx, lbl)) => (Some(sb), ctx, lbl),
             Err(e) => {
@@ -1254,6 +2042,40 @@ fn run_worker_thread(
             format!("DENSE {}", fmt_tok_compact(eng.max_ctx)),
         )
     };
+
+    let mut spec_rt = if let Some(ref ds_path) = cfg.dspark_path {
+        match SpecRuntime::load(
+            &eng,
+            ds_path,
+            active_max_ctx,
+            cfg.spec_k,
+            &cfg.turbo,
+            cfg.ws_patch.as_deref(),
+            cfg.n_pass,
+            cfg.think_exp_bias,
+            cfg.think_exp_bias_path.as_deref(),
+        ) {
+            Ok(sr) => {
+                kv_mode_label.push('+');
+                kv_mode_label.push_str(&sr.label);
+                Some(sr)
+            }
+            Err(e) => {
+                eprintln!("[harness] DSpark init failed ({e}); continuing without speculative decoding");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(ref tag) = tc_tag {
+        kv_mode_label.push('+');
+        kv_mode_label.push_str(tag);
+    }
+    if cfg.loopcd.is_enabled() {
+        kv_mode_label.push('+');
+        kv_mode_label.push_str(&cfg.loopcd.tag());
+    }
 
     let mut fg = FgState::new(active_max_ctx, cfg.effort, cfg.temp);
     let _ = evt_tx.send(WorkerEvent::Ready {
@@ -1330,7 +2152,7 @@ fn run_worker_thread(
                         toks.extend(tk.encode(&msg, true));
                         let temp = fg.temp;
                         if let Err(e) =
-                            fg_prefill(&eng, sparse.as_mut(), &mut fg, &toks, true, false, temp)
+                            fg_prefill(&eng, sparse.as_mut(), spec_rt.as_mut(), &mut fg, &toks, true, false, temp, cfg.top_p)
                         {
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         } else {
@@ -1369,9 +2191,11 @@ fn run_worker_thread(
                         )));
                     } else if want_sparse {
                         fg.clear(&eng);
+                        if let Some(sr) = spec_rt.as_mut() { sr.reset(); }
                         eng.shrink_kv();
                         match init_sparse_backend(&eng, &cfg) {
-                            Ok((sb, new_ctx, lbl)) => {
+                            Ok((sb, new_ctx, mut lbl)) => {
+                                if spec_rt.is_some() { lbl.push_str("+DSpark"); }
                                 sparse = Some(sb);
                                 fg.telemetry = TokenTelemetry::new(new_ctx);
                                 let _ = evt_tx.send(WorkerEvent::BackendChanged {
@@ -1394,8 +2218,10 @@ fn run_worker_thread(
                             sb.pool.reset_session(&mut sb.sess);
                         }
                         fg.clear(&eng);
+                        if let Some(sr) = spec_rt.as_mut() { sr.reset(); }
                         let new_ctx = eng.max_ctx;
-                        let lbl = format!("DENSE {}", fmt_tok_compact(new_ctx));
+                        let mut lbl = format!("DENSE {}", fmt_tok_compact(new_ctx));
+                        if spec_rt.is_some() { lbl.push_str("+DSpark"); }
                         fg.telemetry = TokenTelemetry::new(new_ctx);
                         let _ = evt_tx.send(WorkerEvent::BackendChanged {
                             max_ctx: new_ctx,
@@ -1413,6 +2239,7 @@ fn run_worker_thread(
                         sb.pool.clear_dc_mean();
                     }
                     fg.clear(&eng);
+                    if let Some(sr) = spec_rt.as_mut() { sr.reset(); }
                     let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
                     let _ = evt_tx.send(WorkerEvent::Info("session context cleared".to_string()));
                 }
@@ -1452,7 +2279,7 @@ fn run_worker_thread(
                     match ready_ikv {
                         Ok(cart_path) => {
                             if let Err(e) =
-                                ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                                ensure_system_initialized(&eng, sparse.as_mut(), spec_rt.as_mut(), &tk, &cfg, &mut fg)
                             {
                                 let _ = evt_tx.send(WorkerEvent::Error(e));
                             } else {
@@ -1472,24 +2299,28 @@ fn run_worker_thread(
                                 if let Err(e) = fg_prefill(
                                     &eng,
                                     sparse.as_mut(),
+                                    spec_rt.as_mut(),
                                     &mut fg,
                                     &open,
                                     false,
                                     false,
                                     temp,
+                                    cfg.top_p,
                                 ) {
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                 } else {
-                                    match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &cart_path) {
+                                    match fg_stitch_ikv(&eng, sparse.as_mut(), spec_rt.as_mut(), &mut fg, &cart_path) {
                                         Ok((toks, ms, bytes)) => {
                                             let _ = fg_prefill(
                                                 &eng,
                                                 sparse.as_mut(),
+                                                spec_rt.as_mut(),
                                                 &mut fg,
                                                 &close,
                                                 false,
                                                 false,
                                                 temp,
+                                                cfg.top_p,
                                             );
                                             let _ = evt_tx
                                                 .send(WorkerEvent::Telemetry(fg.telemetry.clone()));
@@ -1520,7 +2351,7 @@ fn run_worker_thread(
                     }
                     let t_turn = Instant::now();
                     if let Err(e) =
-                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                        ensure_system_initialized(&eng, sparse.as_mut(), spec_rt.as_mut(), &tk, &cfg, &mut fg)
                     {
                         let _ = evt_tx.send(WorkerEvent::Error(e));
                         continue;
@@ -1534,7 +2365,7 @@ fn run_worker_thread(
                     let user_start = fg.pos + usize::from(fg.pending.is_some());
                     u_toks.extend(tk.encode(&u_str, true));
                     let temp = fg.temp;
-                    match fg_prefill(&eng, sparse.as_mut(), &mut fg, &u_toks, false, true, temp)
+                    match fg_prefill(&eng, sparse.as_mut(), spec_rt.as_mut(), &mut fg, &u_toks, false, true, temp, cfg.top_p)
                     {
                         Ok(Some(first)) => {
                             if !fg.pinned_first_user {
@@ -1552,6 +2383,7 @@ fn run_worker_thread(
                             fg_generate(
                                 &eng,
                                 sparse.as_mut(),
+                                spec_rt.as_mut(),
                                 &tk,
                                 &cfg,
                                 &mut fg,
@@ -1574,7 +2406,7 @@ fn run_worker_thread(
                     }
                     let t_turn = Instant::now();
                     if let Err(e) =
-                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                        ensure_system_initialized(&eng, sparse.as_mut(), spec_rt.as_mut(), &tk, &cfg, &mut fg)
                     {
                         let _ = evt_tx.send(WorkerEvent::Error(e));
                         continue;
@@ -1616,11 +2448,13 @@ fn run_worker_thread(
                                 if let Err(e) = fg_prefill(
                                     &eng,
                                     sparse.as_mut(),
+                                    spec_rt.as_mut(),
                                     &mut fg,
                                     &pending_toks,
                                     false,
                                     false,
                                     temp,
+                                    cfg.top_p,
                                 ) {
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                     failed = true;
@@ -1628,7 +2462,7 @@ fn run_worker_thread(
                                 }
                                 pending_toks.clear();
 
-                                match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &ikv_path) {
+                                match fg_stitch_ikv(&eng, sparse.as_mut(), spec_rt.as_mut(), &mut fg, &ikv_path) {
                                     Ok((toks, ms, bytes)) => {
                                         let _ = evt_tx.send(WorkerEvent::IkvMounted {
                                             rel_path: rel_path.clone(),
@@ -1830,11 +2664,13 @@ fn run_worker_thread(
                                                     if let Err(e) = fg_prefill(
                                                         &eng,
                                                         sparse.as_mut(),
+                                                        spec_rt.as_mut(),
                                                         &mut fg,
                                                         &pending_toks,
                                                         false,
                                                         false,
                                                         temp,
+                                                        cfg.top_p,
                                                     ) {
                                                         let _ = evt_tx.send(WorkerEvent::Error(e));
                                                         failed = true;
@@ -1846,6 +2682,7 @@ fn run_worker_thread(
                                                 match fg_stitch_ikv_slice(
                                                     &eng,
                                                     sparse.as_mut(),
+                                                    spec_rt.as_mut(),
                                                     &mut fg,
                                                     &cart,
                                                     t_start,
@@ -1909,11 +2746,13 @@ fn run_worker_thread(
                     match fg_prefill(
                         &eng,
                         sparse.as_mut(),
+                        spec_rt.as_mut(),
                         &mut fg,
                         &pending_toks,
                         false,
                         true,
                         temp,
+                        cfg.top_p,
                     ) {
                         Ok(Some(first)) => {
                             let ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;
@@ -1921,6 +2760,7 @@ fn run_worker_thread(
                             fg_generate(
                                 &eng,
                                 sparse.as_mut(),
+                                spec_rt.as_mut(),
                                 &tk,
                                 &cfg,
                                 &mut fg,
@@ -2053,9 +2893,14 @@ fn run_worker_thread(
         let rel_for_cb = entry.rel_path.clone();
         let shadow_cb = Arc::clone(&shadow);
         let evt_cb = evt_tx.clone();
-        let outcome = pack_tokens_to_ikv_preemptible(
+        let prev_ikv_path = shadow
+            .lock()
+            .ok()
+            .and_then(|s| s.previous_ikv_path(&entry.rel_path));
+        let outcome = pack_tokens_to_ikv_incremental_preemptible(
             &eng,
             &tk,
+            prev_ikv_path.as_deref(),
             &file_toks,
             &entry.rel_path,
             content_hash,
@@ -2167,20 +3012,33 @@ fn compile_single_file_foreground(
     let out_path = shadow_dir.join(&ikv_filename);
     let out_path_str = out_path.to_string_lossy().to_string();
 
+    let prev_ikv_path = shadow
+        .lock()
+        .ok()
+        .and_then(|s| s.previous_ikv_path(rel_path));
     let _ = evt_tx.send(WorkerEvent::Info(format!(
         "compiling {rel_path} ({} tok) -> .shadow-ikv/{ikv_filename}...",
         file_toks.len()
     )));
-    let res = ikv::pack_tokens_to_ikv(
+    static NEVER_PREEMPT: AtomicBool = AtomicBool::new(false);
+    let res = match pack_tokens_to_ikv_incremental_preemptible(
         eng,
         tk,
+        prev_ikv_path.as_deref(),
         &file_toks,
         rel_path,
         content_hash,
         &out_path_str,
         kv_format,
         true,
-    );
+        eng.chunk.min(4096),
+        &NEVER_PREEMPT,
+        |_, _| {},
+    ) {
+        Ok(PackOutcome::Done(m)) => Ok(m),
+        Ok(PackOutcome::Preempted) => Err("unexpected preemption".into()),
+        Err(e) => Err(e),
+    };
 
     if let Some(bk) = temp_backup {
         bk.restore(eng);

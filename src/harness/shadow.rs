@@ -607,6 +607,17 @@ impl ShadowStore {
         None
     }
 
+    /// Return the path to a previously compiled `.ikv` cartridge for `rel_path` if it still
+    /// exists on disk (used by incremental edit-diff patching when recompiling a `Stale` file).
+    pub fn previous_ikv_path(&self, rel_path: &str) -> Option<PathBuf> {
+        let entry = self.entries.get(rel_path)?;
+        if entry.ikv_filename.is_empty() {
+            return None;
+        }
+        let p = self.shadow_dir.join(&entry.ikv_filename);
+        if p.is_file() { Some(p) } else { None }
+    }
+
     #[cfg(test)]
     pub fn entry(&self, rel_path: &str) -> Option<&ShadowEntry> {
         self.entries.get(rel_path)

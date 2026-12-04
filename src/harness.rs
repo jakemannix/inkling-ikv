@@ -10,7 +10,9 @@
 //!   compilation & live `.ikv` stitch mounting (`worker.rs`)
 //! - Split-pane ANSI TUI + `--plain` REPL fallback (`tui.rs`)
 
+pub mod history;
 pub mod permissions;
+pub mod proxy;
 pub mod sandbox;
 pub mod shadow;
 pub mod slice;
@@ -64,6 +66,17 @@ pub struct HarnessOpts {
     pub plain: bool,
     pub sparse: bool,
     pub top_k_pages: usize,
+    pub dspark_path: Option<String>,
+    pub spec_k: usize,
+    pub turbo: String,
+    pub ws_patch: Option<String>,
+    pub n_pass: usize,
+    pub loopcd: inkling::loopcd::LoopCdCfg,
+    pub think_compress: f32,
+    pub think_compress_dir: Option<String>,
+    pub think_compress_coda: bool,
+    pub think_exp_bias: f32,
+    pub think_exp_bias_path: Option<String>,
 }
 
 pub fn run_harness(opts: HarnessOpts) {
@@ -165,8 +178,25 @@ pub fn run_harness(opts: HarnessOpts) {
             opts.temp, opts.top_p, INKLING_DEFAULT_TOP_K
         )
     };
+    let spec_desc = if opts.dspark_path.is_some() {
+        if !opts.turbo.is_empty() {
+            format!(", spec=Turbo({})", opts.turbo)
+        } else if opts.spec_k == 0 {
+            ", spec=DSpark+SAM(auto)".to_string()
+        } else {
+            ", spec=DSpark+SAM".to_string()
+        }
+    } else {
+        String::new()
+    };
+    let lcd_tag = opts.loopcd.tag();
+    let lcd_desc = if lcd_tag.is_empty() {
+        String::new()
+    } else {
+        format!(", {lcd_tag}")
+    };
     eprintln!(
-        "[harness] loading single-engine Inkling 2 Mini [{mode_desc}, kv-bits={}, effort={}, {temp_desc}]...",
+        "[harness] loading single-engine Inkling 2 Mini [{mode_desc}, kv-bits={}, effort={}, {temp_desc}{spec_desc}{lcd_desc}]...",
         opts.kv_bits, opts.effort
     );
 
@@ -186,6 +216,17 @@ pub fn run_harness(opts: HarnessOpts) {
         sparse: opts.sparse,
         top_k_pages: opts.top_k_pages,
         no_tools: opts.no_tools,
+        dspark_path: opts.dspark_path.clone(),
+        spec_k: opts.spec_k,
+        turbo: opts.turbo.clone(),
+        ws_patch: opts.ws_patch.clone(),
+        n_pass: opts.n_pass,
+        loopcd: opts.loopcd,
+        think_compress: opts.think_compress,
+        think_compress_dir: opts.think_compress_dir.clone(),
+        think_compress_coda: opts.think_compress_coda,
+        think_exp_bias: opts.think_exp_bias,
+        think_exp_bias_path: opts.think_exp_bias_path.clone(),
         system_prompt: if opts.no_tools {
             build_system_prompt_read_only(&workdir_name)
         } else {
@@ -1151,5 +1192,180 @@ mod tests {
             .unwrap_err();
         assert!(err_dup.contains("already read earlier"));
         assert!(err_dup.contains("final response"));
+    }
+
+    #[test]
+    fn test_default_kv_bits_is_wht_kv4() {
+        assert_eq!(crate::DEFAULT_KV_BITS, 4);
+        assert_eq!(
+            crate::ikv::kv_bits_to_format(crate::DEFAULT_KV_BITS),
+            crate::ikv::KV_FMT_WHT_KV4
+        );
+        assert_eq!(crate::ikv::kv_bits_to_format(3), crate::ikv::KV_FMT_WHT_K3V2);
+        assert_eq!(crate::ikv::kv_bits_to_format(16), crate::ikv::KV_FMT_FP16);
+        assert_eq!(
+            crate::ikv::kv_bits_to_format(43),
+            crate::ikv::KV_FMT_WHT_DELTA43
+        );
+        assert_eq!(
+            crate::ikv::kv_bits_to_format(42),
+            crate::ikv::KV_FMT_WHT_DELTA42
+        );
+        assert_eq!(
+            crate::ikv::kv_bits_to_format(32),
+            crate::ikv::KV_FMT_WHT_DELTA32
+        );
+    }
+
+    #[test]
+    fn test_session_repeat_read_deduplication_and_edit_invalidation() {
+        use super::shadow::read_indexable_file;
+        use super::tui::MountedReadTracker;
+
+        let root = TestDir::new("repeat_read_dedup");
+        let workdir = root.path().join("ws");
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        let file = workdir.join("src/big.rs");
+        std::fs::write(&file, "pub const VERSION: u32 = 1;\n").unwrap();
+
+        let mut tracker = MountedReadTracker::new();
+        assert!(tracker.is_empty());
+
+        let (_, _, _, hash_v1) = read_indexable_file(&file, "src/big.rs").unwrap();
+        // First read: not yet mounted -> None (proceed with mount)
+        assert_eq!(tracker.check_repeat_whole_read("src/big.rs", hash_v1), None);
+
+        // Record whole-file mount (25,000 tok)
+        tracker.record_mount("src/big.rs", hash_v1, 25_000);
+        assert_eq!(tracker.len(), 1);
+
+        // Unchanged repeat read -> returns exact crisp dedup tool result!
+        let dedup = tracker
+            .check_repeat_whole_read("src/big.rs", hash_v1)
+            .expect("unchanged repeat read must deduplicate");
+        assert_eq!(
+            dedup,
+            "'src/big.rs' (25000 tok) is already mounted verbatim in your current context and unchanged on disk. Refer directly to the copy already in context (or pass start_line/end_line if you want a specific line-numbered slice)."
+        );
+
+        // Edit file on disk (same byte length!) -> hash changes -> fresh read allowed!
+        exec_edit_file(&file, "VERSION: u32 = 1;", "VERSION: u32 = 2;", false).unwrap();
+        let (_, _, _, hash_v2) = read_indexable_file(&file, "src/big.rs").unwrap();
+        assert_ne!(hash_v1, hash_v2);
+        assert_eq!(
+            tracker.check_repeat_whole_read("src/big.rs", hash_v2),
+            None,
+            "modified file MUST allow fresh read"
+        );
+
+        // Updating tracker to hash_v2 re-enables dedup on unchanged v2
+        tracker.record_mount("src/big.rs", hash_v2, 25_010);
+        assert!(tracker
+            .check_repeat_whole_read("src/big.rs", hash_v2)
+            .unwrap()
+            .contains("25010 tok"));
+
+        // Clearing on /clear or /backend reset removes all tracked entries
+        tracker.clear();
+        assert!(tracker.is_empty());
+        assert_eq!(tracker.check_repeat_whole_read("src/big.rs", hash_v2), None);
+    }
+
+    #[test]
+    fn test_edit_history_diff_undo_stack_and_shadow_sync() {
+        use super::history::{read_previous_contents, EditHistory, EditRecord};
+        use super::tools::exec_write_file;
+
+        let root = TestDir::new("edit_hist");
+        let workdir = root.path().join("ws");
+        let shadow_dir = workdir.join(".shadow-ikv");
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        let existing = workdir.join("src/lib.rs");
+        let original = "fn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    2\n}\n";
+        std::fs::write(&existing, original).unwrap();
+
+        let wd_canon = std::fs::canonicalize(&workdir).unwrap();
+        let existing_canon = wd_canon.join("src/lib.rs");
+        let mut store = ShadowStore::open(wd_canon.clone(), shadow_dir.clone()).unwrap();
+        store.scan_workspace().unwrap();
+        // Mark src/lib.rs Fresh initially
+        let e0 = store.entry("src/lib.rs").unwrap().clone();
+        let ikv0 = format!("{:016x}.ikv", e0.fnv1a_hash);
+        std::fs::write(shadow_dir.join(&ikv0), b"IKV1_OLD").unwrap();
+        store
+            .mark_fresh("src/lib.rs", e0.fnv1a_hash, e0.size, e0.mtime_secs, ikv0, 40, 16)
+            .unwrap();
+
+        let mut hist = EditHistory::new();
+        assert!(hist.is_empty());
+        assert!(hist.diff_latest().is_none());
+        assert_eq!(hist.undo_latest(Some(&mut store)).unwrap(), None);
+
+        // 1. First edit on existing file
+        let prev1 = read_previous_contents(&existing_canon);
+        exec_edit_file(&existing_canon, "    1\n", "    10\n", false).unwrap();
+        let new1 = read_previous_contents(&existing_canon).unwrap();
+        hist.push(EditRecord {
+            canonical_path: existing_canon.clone(),
+            relative_path: "src/lib.rs".into(),
+            tool: "edit_file".into(),
+            previous: prev1,
+            new: new1.clone(),
+        });
+
+        let diff1 = hist.diff_latest().expect("diff for edit 1");
+        assert!(diff1.contains("DIFF · src/lib.rs · edit_file"));
+        assert!(diff1.contains("-     2 |     1"));
+        assert!(diff1.contains("+     2 |     10"));
+
+        // 2. Second mutation: create a brand-new file via write_file
+        let new_file = wd_canon.join("src/brand_new.rs");
+        let prev2 = read_previous_contents(&new_file);
+        assert!(prev2.is_none());
+        let new_content = "pub const HI: &str = \"hello\";\n";
+        exec_write_file(&new_file, new_content).unwrap();
+        store.mark_modified_and_prioritize("src/brand_new.rs").unwrap();
+        hist.push(EditRecord {
+            canonical_path: new_file.clone(),
+            relative_path: "src/brand_new.rs".into(),
+            tool: "write_file".into(),
+            previous: prev2,
+            new: new_content.into(),
+        });
+        assert_eq!(hist.len(), 2);
+
+        let diff2 = hist.diff_latest().expect("diff for new file");
+        assert!(diff2.contains("--- /dev/null"));
+        assert!(diff2.contains("+++ b/src/brand_new.rs"));
+        assert!(diff2.contains("+     1 | pub const HI: &str = \"hello\";"));
+
+        // 3. Undo top (removes brand_new.rs & notifies ShadowStore via mark_deleted)
+        let u2 = hist.undo_latest(Some(&mut store)).unwrap().unwrap();
+        assert!(u2.contains("removed newly created src/brand_new.rs"));
+        assert!(!new_file.exists());
+        assert!(store.entry("src/brand_new.rs").is_none());
+        assert_eq!(hist.len(), 1);
+
+        // 4. Undo edit 1 (restores original src/lib.rs atomically & marks Stale + prioritized!)
+        let u1 = hist.undo_latest(Some(&mut store)).unwrap().unwrap();
+        assert!(u1.contains("restored src/lib.rs"));
+        assert_eq!(std::fs::read_to_string(&existing_canon).unwrap(), original);
+        assert_eq!(store.entry("src/lib.rs").unwrap().status, ShadowState::Stale);
+        assert_eq!(
+            store.queue_snapshot().first().map(|s| s.as_str()),
+            Some("src/lib.rs")
+        );
+        assert!(hist.is_empty());
+
+        // 5. Clear empties remaining records
+        hist.push(EditRecord {
+            canonical_path: existing_canon,
+            relative_path: "src/lib.rs".into(),
+            tool: "edit_file".into(),
+            previous: Some(original.into()),
+            new: new1,
+        });
+        hist.clear();
+        assert!(hist.is_empty());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "inkling-ikv"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 description = "Pre-compiled .ikv KV-cache cartridges & instant multi-file stitching for Inkling 2 Mini"
 license = "GPL-3.0-or-later"

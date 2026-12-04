@@ -9,8 +9,11 @@
 //! - Cooperative tool loop: permission modals and child shell commands execute on Thread 1 / a
 //!   helper thread while Thread 2 keeps the GPU idle shadow compiler running!
 
+use crate::harness::history::{read_previous_contents, EditHistory, EditRecord};
 use crate::harness::permissions::{PermissionDecision, PermissionPolicy, SessionGrantKey};
-use crate::harness::shadow::{ShadowEntry, ShadowState, ShadowStore, MAX_SHADOW_FILE_BYTES};
+use crate::harness::shadow::{
+    read_indexable_file, ShadowEntry, ShadowState, ShadowStore, MAX_SHADOW_FILE_BYTES,
+};
 use crate::harness::slice::{
     parse_shell_read_slices, resolve_line_range, ShellSlicePart, SliceSpec,
 };
@@ -23,7 +26,7 @@ use crate::harness::tools::{
 use crate::harness::worker::{
     IkvChainSegment, ShadowWorkerStatus, ToolResultItem, WorkerCmd, WorkerEvent, WorkerHandle,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -58,6 +61,54 @@ pub fn check_ikv_ctx_budget(
         Err(format!(
             "Context budget guard: '{rel_path}' ({file_toks} tok) exceeds remaining context budget ({free} tok free; {used_toks}/{max_ctx} used). Pass a smaller start_line/end_line range or synthesize your answer from the files already read."
         ))
+    }
+}
+
+/// Tracks `(rel_path -> (content_hash, tokens))` for every file mounted whole into the
+/// current live KV session so unchanged repeat whole-file `read_file` calls return a concise
+/// dedup notice instead of mounting a duplicate cartridge into KV context.
+#[derive(Clone, Debug, Default)]
+pub struct MountedReadTracker {
+    mounted: HashMap<String, (u64, usize)>,
+}
+
+impl MountedReadTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.mounted.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.mounted.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.mounted.is_empty()
+    }
+
+    /// Record (or refresh) a whole-file mount in the active session.
+    pub fn record_mount(&mut self, rel_path: &str, content_hash: u64, tokens: usize) {
+        self.mounted
+            .insert(rel_path.to_string(), (content_hash, tokens));
+    }
+
+    /// If `rel_path` is already mounted whole in this session with the exact same `current_hash`,
+    /// return the crisp short dedup tool result; otherwise return `None` so the caller proceeds
+    /// with the fresh read/mount.
+    pub fn check_repeat_whole_read(&self, rel_path: &str, current_hash: u64) -> Option<String> {
+        let &(mounted_hash, toks) = self.mounted.get(rel_path)?;
+        if mounted_hash == current_hash {
+            Some(format!(
+                "'{rel_path}' ({toks} tok) is already mounted verbatim in your current context and unchanged on disk. Refer directly to the copy already in context (or pass start_line/end_line if you want a specific line-numbered slice)."
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -419,6 +470,8 @@ struct AgentApp {
     transcript: Vec<TranscriptLine>,
     scroll_offset: usize, // lines scrolled UP from bottom (0 = pinned to bottom)
     mounted_files: Vec<MountedFileRecord>,
+    mounted_reads: MountedReadTracker,
+    edit_history: EditHistory,
     telemetry: TokenTelemetry,
     shadow_status: ShadowWorkerStatus,
 
@@ -491,6 +544,8 @@ impl AgentApp {
             transcript: Vec::new(),
             scroll_offset: 0,
             mounted_files: Vec::new(),
+            mounted_reads: MountedReadTracker::new(),
+            edit_history: EditHistory::new(),
             telemetry: TokenTelemetry::new(max_ctx),
             shadow_status: ShadowWorkerStatus::Idle,
             generating: false,
@@ -605,6 +660,7 @@ impl AgentApp {
                     self.kv_mode_label = kv_mode_label;
                     self.telemetry = TokenTelemetry::new(max_ctx);
                     self.mounted_files.clear();
+                    self.mounted_reads.clear();
                 }
                 WorkerEvent::InitError(e) => {
                     self.push_line(LineStyle::Error, e);
@@ -646,6 +702,13 @@ impl AgentApp {
                             tokens,
                             stitch_ms,
                         });
+                    }
+                    // Track whole-file mounts (including `/mount`) for repeat-read deduplication.
+                    if !from_tool || !rel_path.contains(':') {
+                        let abs = self.policy.workdir().join(&rel_path);
+                        if let Some((_, _, _, cur_hash)) = read_indexable_file(&abs, &rel_path) {
+                            self.mounted_reads.record_mount(&rel_path, cur_hash, tokens);
+                        }
                     }
                     let badge = if !from_tool {
                         format!("[/mount: {rel_path}]")
@@ -1057,8 +1120,38 @@ impl AgentApp {
                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
                 let rel_opt = self.policy.rel_to_workdir(&canon);
 
+                // Whole-file repeat-read deduplication: if already mounted verbatim in the live
+                // session and unchanged on disk (exact same content hash), avoid duplicating a
+                // huge cartridge in KV context and return a concise reminder instead!
+                let whole_read = start_line.is_none() && end_line.is_none();
+                let cur_whole_hash = if whole_read {
+                    rel_opt
+                        .as_ref()
+                        .and_then(|rel| read_indexable_file(&canon, rel).map(|(_, _, _, h)| h))
+                } else {
+                    None
+                };
+                if whole_read {
+                    if let (Some(rel), Some(cur_hash)) = (rel_opt.as_ref(), cur_whole_hash) {
+                        if let Some(dedup_msg) =
+                            self.mounted_reads.check_repeat_whole_read(rel, cur_hash)
+                        {
+                            self.push_line(
+                                LineStyle::ToolBody,
+                                "╰─ ↺ dedup: already mounted verbatim & unchanged on disk",
+                            );
+                            self.batch_results.push(ToolResultItem::Text {
+                                tool: "read_file".to_string(),
+                                target: path,
+                                body: dedup_msg,
+                            });
+                            return;
+                        }
+                    }
+                }
+
                 // Live `.ikv` mount HIT path for whole-file workspace reads (bypassed in `--no-ikv` mode)!
-                if !self.no_ikv && start_line.is_none() && end_line.is_none() {
+                if !self.no_ikv && whole_read {
                     if let Some(rel) = &rel_opt {
                         let fresh = self
                             .shadow
@@ -1082,6 +1175,9 @@ impl AgentApp {
                                 Ok(()) => {
                                     self.batch_planned_toks =
                                         self.batch_planned_toks.saturating_add(toks);
+                                    if let Some(h) = cur_whole_hash {
+                                        self.mounted_reads.record_mount(rel, h, toks);
+                                    }
                                     self.push_line(
                                         LineStyle::ToolBody,
                                         format!("╰─ stitching cached .ikv ({toks} tok)..."),
@@ -1227,6 +1323,12 @@ impl AgentApp {
                 };
                 match exec_read_file_text_with_cap(&canon, start_line, end_line, read_cap) {
                     Ok(text) => {
+                        if whole_read && !text.contains("\n... (truncated at ") {
+                            if let (Some(rel), Some(h)) = (rel_opt.as_ref(), cur_whole_hash) {
+                                let est_toks = (text.len() / 4).max(1);
+                                self.mounted_reads.record_mount(rel, h, est_toks);
+                            }
+                        }
                         let lines = text.lines().count();
                         let bytes = text.len();
                         let suffix = if self.no_ikv {
@@ -1270,8 +1372,22 @@ impl AgentApp {
             } => {
                 self.push_line(LineStyle::ToolHeader, format!("╭─ edit_file · {path}"));
                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                let prev = read_previous_contents(&canon);
                 match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
                     Ok(sum) => {
+                        if let Some(new_text) = read_previous_contents(&canon) {
+                            let rel = self
+                                .policy
+                                .rel_to_workdir(&canon)
+                                .unwrap_or_else(|| canon.to_string_lossy().replace('\\', "/"));
+                            self.edit_history.push(EditRecord {
+                                canonical_path: canon.clone(),
+                                relative_path: rel,
+                                tool: "edit_file".to_string(),
+                                previous: prev,
+                                new: new_text,
+                            });
+                        }
                         if !self.no_ikv {
                             if let Some(rel) = self.policy.rel_to_workdir(&canon) {
                                 if let Ok(mut s) = self.shadow.lock() {
@@ -1316,8 +1432,23 @@ impl AgentApp {
             ParsedToolCall::WriteFile { path, content } => {
                 self.push_line(LineStyle::ToolHeader, format!("╭─ write_file · {path}"));
                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                let prev = read_previous_contents(&canon);
                 match exec_write_file(&canon, &content) {
                     Ok(msg) => {
+                        let final_canon =
+                            std::fs::canonicalize(&canon).unwrap_or_else(|_| canon.clone());
+                        let rel = self
+                            .policy
+                            .rel_to_workdir(&final_canon)
+                            .or_else(|| self.policy.rel_to_workdir(&canon))
+                            .unwrap_or_else(|| final_canon.to_string_lossy().replace('\\', "/"));
+                        self.edit_history.push(EditRecord {
+                            canonical_path: final_canon,
+                            relative_path: rel,
+                            tool: "write_file".to_string(),
+                            previous: prev,
+                            new: content,
+                        });
                         if !self.no_ikv {
                             if let Some(rel) = self.policy.rel_to_workdir(&canon) {
                                 if let Ok(mut s) = self.shadow.lock() {
@@ -1631,6 +1762,8 @@ impl AgentApp {
                     "  /effort <f>        set thinking effort level (0.0 .. 1.0)",
                     "  /temp <f>          set sampling temperature (default 1.0; 0 = greedy)",
                     "  /backend           toggle KV backend (Kv256k-Sparse 256K <-> Dense FP16) [also /sparse, /dense]",
+                    "  /diff              show readable diff (- removed / + added) for the latest edit/write",
+                    "  /undo              undo the latest edit/write (restores atomically or removes new file)",
                     "  /transcript        show path to auto-saved session transcript markdown",
                     "  /clear             reset conversation context & transcript",
                     "  /quit              exit harness cleanly",
@@ -1680,6 +1813,33 @@ impl AgentApp {
                     );
                 } else {
                     self.push_line(LineStyle::Error, "transcript recorder unavailable");
+                }
+            }
+            "/diff" => match self.edit_history.diff_latest() {
+                Some(d) => self.push_line(LineStyle::System, d.trim_end()),
+                None => self.push_line(
+                    LineStyle::System,
+                    "no edits recorded yet (run edit_file or write_file first)",
+                ),
+            },
+            "/undo" => {
+                let res = if self.no_ikv {
+                    self.edit_history.undo_latest(None)
+                } else if let Ok(mut st) = self.shadow.lock() {
+                    self.edit_history.undo_latest(Some(&mut st))
+                } else {
+                    self.edit_history.undo_latest(None)
+                };
+                match res {
+                    Ok(Some(msg)) => {
+                        self.push_line(LineStyle::System, format!("[UNDO] {msg}"));
+                    }
+                    Ok(None) => {
+                        self.push_line(LineStyle::System, "nothing to undo (edit history is empty)");
+                    }
+                    Err(e) => {
+                        self.push_line(LineStyle::Error, format!("undo failed: {e}"));
+                    }
                 }
             }
             "/tokens" => {
@@ -1908,6 +2068,8 @@ impl AgentApp {
             "/clear" => {
                 self.transcript.clear();
                 self.mounted_files.clear();
+                self.mounted_reads.clear();
+                self.edit_history.clear();
                 self.scroll_offset = 0;
                 self.pending_tools.clear();
                 self.batch_results.clear();

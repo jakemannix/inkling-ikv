@@ -128,9 +128,10 @@ names have the template's values (`low` 0.2, `medium` 0.7, `high` 0.9, `xhigh` a
 Run so far: an Apple M4 Max (Metal) with the stock model, exact and fast mode, the three clients of the table
 with one small task each; the Q2_K model with a test client (three turns, a tool call). An RTX 5080 (CUDA) with
 the Q2_K model and the test client: pool and dense, exact and fast mode, cartridges, the three formats; there a
-turn that finds its conversation kept starts after 0.2 s and answers at 122 tokens/s. Not run: the harnesses
-against a server on an NVIDIA card, an AMD card, long sessions, two conversations at once, a conversation that
-reaches the context limit.
+turn that finds its conversation kept starts after 0.2 s and answers at 122 tokens/s. On an AMD card (a contributor's
+Radeon RX 6750 XT, ROCm) `check` and `read --sparse` ran, with cartridges mounted on the GPU; the server did not.
+Not run: the harnesses against a server on an NVIDIA card, the server on an AMD card, long sessions, two
+conversations at once, a conversation that reaches the context limit.
 
 ## When to Use What
 

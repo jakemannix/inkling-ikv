@@ -13,7 +13,8 @@ import subprocess
 import modal
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENGINE = os.path.join(os.path.dirname(HERE), "jake_erisinky")
+# INK_ENGINE_DIR: another checkout of the engine (a git worktree with a change under review, for example)
+ENGINE = os.environ.get("INK_ENGINE_DIR") or os.path.join(os.path.dirname(HERE), "jake_erisinky")
 SKIP = ["target", ".git", "kernels-out", "third_party", "models", "benchmarks", "**/*.gguf", "**/*.ikv"]
 
 image = (
